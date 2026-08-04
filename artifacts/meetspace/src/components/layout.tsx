@@ -20,7 +20,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         <div className="p-6">
           <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
             <Video className="w-6 h-6 text-blue-500" />
-            MeetSpace
+            IntelMeet
           </h1>
         </div>
 

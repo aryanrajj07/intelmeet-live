@@ -47,7 +47,7 @@ export default function Register() {
             <Video className="w-6 h-6" />
           </div>
           <h1 className="text-3xl font-bold tracking-tight mb-2">Create account</h1>
-          <p className="text-muted-foreground">Get started with MeetSpace</p>
+          <p className="text-muted-foreground">Get started with <IntelMeet></IntelMeet></p>
         </div>
 
         <div className="bg-card border border-border p-6 sm:p-8 rounded-xl shadow-2xl">
