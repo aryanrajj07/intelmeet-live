@@ -44,7 +44,7 @@ export function setAuthTokenGetter(getter: AuthTokenGetter | null): void {
   _authTokenGetter = getter;
 }
 
-// MEETSPACE SPECIFIC: Set the default token getter
+// INTELMEET SPECIFIC: Set the default token getter
 setAuthTokenGetter(() => {
   if (typeof window !== "undefined") {
     return localStorage.getItem("meetspace_token");
