@@ -1,12 +1,25 @@
-import { createContext, useContext, ReactNode, useEffect, useState } from "react";
+import { createContext, useContext, ReactNode, useState, useCallback, useEffect } from "react";
 import { useLocation } from "wouter";
-import { useGetMe, getGetMeQueryKey } from "@workspace/api-client-react";
+import { getGetMeQueryKey } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
+import {
+  LocalUser,
+  createGuestUser,
+  getLocalUser,
+  isBackendConfigured,
+  isDemoToken,
+  saveLocalUser,
+} from "@/lib/demo-store";
 
 interface AuthContextType {
   token: string | null;
-  setToken: (token: string | null) => void;
+  user: LocalUser | null;
+  isDemo: boolean;
+  hasBackend: boolean;
   isAuthenticated: boolean;
+  setToken: (token: string | null, profile?: LocalUser | null) => void;
+  enterDemo: (name?: string, email?: string) => LocalUser;
+  updateProfileName: (name: string) => void;
   logout: () => void;
 }
 
@@ -16,26 +29,77 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setTokenState] = useState<string | null>(() => {
     return localStorage.getItem("meetspace_token");
   });
+  const [user, setUser] = useState<LocalUser | null>(() => getLocalUser());
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
+  const hasBackend = isBackendConfigured();
 
-  const setToken = (newToken: string | null) => {
+  useEffect(() => {
+    if (token && isDemoToken(token) && !user) {
+      const created = createGuestUser("Guest Host");
+      setUser(created.user);
+    }
+  }, [token, user]);
+
+  const setToken = useCallback((newToken: string | null, profile?: LocalUser | null) => {
     if (newToken) {
       localStorage.setItem("meetspace_token", newToken);
     } else {
       localStorage.removeItem("meetspace_token");
     }
     setTokenState(newToken);
-  };
+    if (profile !== undefined) {
+      setUser(profile);
+      if (profile) saveLocalUser(profile);
+    }
+  }, []);
 
-  const logout = () => {
-    setToken(null);
+  const enterDemo = useCallback(
+    (name?: string, email?: string) => {
+      const { user: guest, token: demoToken } = createGuestUser(name || "Guest Host", email);
+      setTokenState(demoToken);
+      setUser(guest);
+      return guest;
+    },
+    []
+  );
+
+  const updateProfileName = useCallback(
+    (name: string) => {
+      const clean = name.trim();
+      if (!clean) return;
+      if (user) {
+        const next = { ...user, name: clean };
+        setUser(next);
+        saveLocalUser(next);
+      } else {
+        enterDemo(clean);
+      }
+    },
+    [user, enterDemo]
+  );
+
+  const logout = useCallback(() => {
+    localStorage.removeItem("meetspace_token");
+    setTokenState(null);
     queryClient.removeQueries({ queryKey: getGetMeQueryKey() });
-    setLocation("/login");
-  };
+    setLocation("/");
+  }, [queryClient, setLocation]);
 
   return (
-    <AuthContext.Provider value={{ token, setToken, isAuthenticated: !!token, logout }}>
+    <AuthContext.Provider
+      value={{
+        token,
+        user,
+        isDemo: !hasBackend || isDemoToken(token),
+        hasBackend,
+        isAuthenticated: Boolean(token),
+        setToken,
+        enterDemo,
+        updateProfileName,
+        logout,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
@@ -47,4 +111,4 @@ export function useAuth() {
     throw new Error("useAuth must be used within an AuthProvider");
   }
   return context;
-}  
+}

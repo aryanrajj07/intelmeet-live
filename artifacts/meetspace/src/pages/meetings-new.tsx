@@ -4,9 +4,10 @@ import { useCreateMeeting } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Card } from "@/components/ui/card";
-import { Video, Calendar, Clock } from "lucide-react";
+import { Video, Calendar, Clock, ArrowLeft, Sparkles } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { useAuth } from "@/hooks/use-auth";
+import { createLocalMeeting } from "@/lib/demo-store";
 
 export default function NewMeeting() {
   const [title, setTitle] = useState("");
@@ -14,14 +15,36 @@ export default function NewMeeting() {
   const [scheduledTime, setScheduledTime] = useState("");
   const [, setLocation] = useLocation();
   const { toast } = useToast();
+  const { user, isDemo, hasBackend, enterDemo } = useAuth();
   const createMeeting = useCreateMeeting();
+  const useApi = hasBackend && !isDemo;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    
-    let combinedDateTime = undefined;
+    let combinedDateTime: string | undefined;
     if (scheduledAt && scheduledTime) {
       combinedDateTime = new Date(`${scheduledAt}T${scheduledTime}`).toISOString();
+    } else if (scheduledAt) {
+      combinedDateTime = new Date(`${scheduledAt}T10:00`).toISOString();
+    }
+
+    if (!useApi) {
+      const host = user || enterDemo("Guest Host");
+      const meeting = createLocalMeeting({
+        title,
+        scheduledAt: combinedDateTime,
+        host,
+      });
+      if (combinedDateTime) {
+        toast({
+          title: "Meeting scheduled",
+          description: `Room code ${meeting.roomCode} is ready to share.`,
+        });
+        setLocation(`/meetings/${meeting.id}`);
+      } else {
+        setLocation(`/room/${meeting.roomCode}`);
+      }
+      return;
     }
 
     createMeeting.mutate(
@@ -29,11 +52,11 @@ export default function NewMeeting() {
       {
         onSuccess: (meeting) => {
           if (combinedDateTime) {
-            setLocation(`/meetings/${meeting.id}`);
             toast({
               title: "Meeting scheduled",
               description: "Your meeting has been scheduled successfully.",
             });
+            setLocation(`/meetings/${meeting.id}`);
           } else {
             setLocation(`/room/${meeting.roomCode}`);
           }
@@ -42,75 +65,118 @@ export default function NewMeeting() {
           toast({
             title: "Failed to create meeting",
             description: "An error occurred. Please try again.",
-            variant: "destructive"
+            variant: "destructive",
           });
-        }
+        },
       }
     );
   };
 
   return (
-    <div className="space-y-8 max-w-2xl mx-auto">
+    <div className="space-y-6 max-w-2xl mx-auto">
+      <button
+        type="button"
+        onClick={() => setLocation("/dashboard")}
+        className="inline-flex items-center gap-1.5 text-sm text-slate-400 hover:text-slate-100 transition-colors cursor-pointer"
+      >
+        <ArrowLeft className="w-4 h-4" />
+        Back to Dashboard
+      </button>
+
       <div>
-        <h1 className="text-3xl font-bold tracking-tight">New Meeting</h1>
-        <p className="text-muted-foreground mt-2">Start right away or schedule for later.</p>
+        <h1 className="text-2xl sm:text-3xl font-bold text-slate-50">New Meeting</h1>
+        <p className="text-sm text-slate-400 mt-1">
+          Start a live room immediately or schedule one with a shareable invite link.
+        </p>
       </div>
 
-      <Card className="p-8 bg-card border-border rounded-xl">
+      <div className="surface-panel p-6 sm:p-8 border border-white/[0.08] rounded-2xl">
         <form onSubmit={handleSubmit} className="space-y-6">
           <div className="space-y-2">
-            <Label htmlFor="title" className="text-base font-semibold">Meeting Title</Label>
-            <Input 
-              id="title" 
+            <Label htmlFor="title" className="text-sm font-semibold text-slate-200">
+              Meeting Title
+            </Label>
+            <Input
+              id="title"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g., Weekly Sync, Project Kickoff" 
+              placeholder="e.g. Weekly Design Sync, Demo Walkthrough"
               required
-              className="text-lg py-6 bg-background"
+              className="h-12 text-base bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
             />
           </div>
 
-          <div className="pt-4 border-t border-border/50">
-            <h3 className="text-lg font-semibold mb-4">Schedule (Optional)</h3>
-            <div className="grid grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <span className="text-xs text-slate-400 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+              Quick suggestions
+            </span>
+            <div className="flex flex-wrap gap-2">
+              {["Team Standup", "Product Demo", "Design Review", "Coffee Chat ☕"].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setTitle(preset)}
+                  className="px-3 py-1 rounded-full bg-white/[0.05] hover:bg-teal-500/15 hover:text-teal-300 text-xs text-slate-300 transition-colors cursor-pointer"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-5 border-t border-white/[0.07] space-y-4">
+            <h3 className="text-sm font-semibold text-slate-200">
+              Schedule for later <span className="text-slate-500 font-normal">(optional)</span>
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
-                <Label htmlFor="date" className="flex items-center gap-2">
-                  <Calendar className="w-4 h-4" /> Date
+                <Label htmlFor="date" className="flex items-center gap-2 text-slate-300 text-xs">
+                  <Calendar className="w-3.5 h-3.5 text-teal-400" /> Date
                 </Label>
-                <Input 
-                  id="date" 
+                <Input
+                  id="date"
                   type="date"
                   value={scheduledAt}
                   onChange={(e) => setScheduledAt(e.target.value)}
-                  className="bg-background"
+                  className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="time" className="flex items-center gap-2">
-                  <Clock className="w-4 h-4" /> Time
+                <Label htmlFor="time" className="flex items-center gap-2 text-slate-300 text-xs">
+                  <Clock className="w-3.5 h-3.5 text-teal-400" /> Time
                 </Label>
-                <Input 
-                  id="time" 
+                <Input
+                  id="time"
                   type="time"
                   value={scheduledTime}
                   onChange={(e) => setScheduledTime(e.target.value)}
-                  className="bg-background"
+                  className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
                 />
               </div>
             </div>
           </div>
 
-          <div className="pt-6 flex justify-end gap-4">
-            <Button type="button" variant="outline" onClick={() => setLocation("/")}>
+          <div className="pt-4 flex flex-col-reverse sm:flex-row justify-end gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setLocation("/dashboard")}
+              className="h-11 rounded-xl border-white/12 bg-transparent hover:bg-white/[0.05] cursor-pointer"
+            >
               Cancel
             </Button>
-            <Button type="submit" className="bg-blue-600 hover:bg-blue-700 gap-2" disabled={createMeeting.isPending}>
-              <Video className="w-4 h-4" />
+            <Button
+              type="submit"
+              disabled={createMeeting.isPending}
+              className="h-11 px-6 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold cursor-pointer"
+            >
+              <Video className="w-4 h-4 mr-2" />
               {scheduledAt ? "Schedule Meeting" : "Start Meeting Now"}
             </Button>
           </div>
         </form>
-      </Card>
+      </div>
     </div>
   );
 }

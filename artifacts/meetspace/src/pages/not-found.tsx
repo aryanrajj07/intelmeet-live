@@ -1,21 +1,24 @@
-import { Card, CardContent } from "@/components/ui/card";
-import { AlertCircle } from "lucide-react";
+import { Link } from "wouter";
+import { Button } from "@/components/ui/button";
+import { BrandLogo } from "@/components/brand-logo";
+import { ArrowLeft } from "lucide-react";
 
 export default function NotFound() {
   return (
-    <div className="min-h-screen w-full flex items-center justify-center bg-gray-50">
-      <Card className="w-full max-w-md mx-4">
-        <CardContent className="pt-6">
-          <div className="flex mb-4 gap-2">
-            <AlertCircle className="h-8 w-8 text-red-500" />
-            <h1 className="text-2xl font-bold text-gray-900">404 Page Not Found</h1>
-          </div>
-
-          <p className="mt-4 text-sm text-gray-600">
-            Did you forget to add the page to the router?
-          </p>
-        </CardContent>
-      </Card>
+    <div className="min-h-screen flex flex-col items-center justify-center bg-background text-foreground p-6 text-center space-y-5">
+      <BrandLogo size="lg" />
+      <div className="space-y-2">
+        <h1 className="text-4xl font-extrabold text-slate-50">404</h1>
+        <p className="text-slate-400 text-sm max-w-sm">
+          We couldn&apos;t find that meeting room or page. Double-check the link and try again.
+        </p>
+      </div>
+      <Link href="/">
+        <Button className="bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold rounded-xl px-5">
+          <ArrowLeft className="w-4 h-4 mr-1.5" />
+          Back to IntelMeet
+        </Button>
+      </Link>
     </div>
   );
 }

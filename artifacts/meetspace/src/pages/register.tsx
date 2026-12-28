@@ -5,97 +5,149 @@ import { useAuth } from "@/hooks/use-auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Video } from "lucide-react";
+import { BrandLogo } from "@/components/brand-logo";
 import { useToast } from "@/hooks/use-toast";
 import { motion } from "framer-motion";
+import { ArrowRight, Sparkles } from "lucide-react";
 
 export default function Register() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [, setLocation] = useLocation();
-  const { setToken } = useAuth();
+  const { setToken, enterDemo, hasBackend } = useAuth();
   const { toast } = useToast();
   const register = useRegister();
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    register.mutate({ data: { name, email, password } }, {
-      onSuccess: (res) => {
-        setToken(res.token);
-        setLocation("/");
-      },
-      onError: () => {
-        toast({
-          title: "Registration failed",
-          description: "Please check your information and try again.",
-          variant: "destructive"
-        });
+    if (!hasBackend) {
+      enterDemo(name, email);
+      toast({
+        title: "Account ready",
+        description: "Your local IntelMeet workspace is set up.",
+      });
+      setLocation("/dashboard");
+      return;
+    }
+
+    register.mutate(
+      { data: { name, email, password } },
+      {
+        onSuccess: (res) => {
+          setToken(res.token, {
+            id: res.user.id,
+            name: res.user.name,
+            email: res.user.email,
+            avatarUrl: res.user.avatarUrl,
+            createdAt: res.user.createdAt,
+          });
+          setLocation("/dashboard");
+        },
+        onError: () => {
+          toast({
+            title: "Registration failed",
+            description: "Please check your information and try again.",
+            variant: "destructive",
+          });
+        },
       }
-    });
+    );
   };
 
   return (
-    <div className="min-h-screen flex flex-col items-center justify-center bg-background text-foreground p-4">
-      <motion.div 
-        initial={{ opacity: 0, y: 20 }}
+    <div className="min-h-screen flex flex-col items-center justify-center bg-background text-foreground p-5">
+      <motion.div
+        initial={{ opacity: 0, y: 18 }}
         animate={{ opacity: 1, y: 0 }}
-        className="w-full max-w-md"
+        transition={{ duration: 0.4 }}
+        className="w-full max-w-md space-y-6"
       >
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-blue-500/10 text-blue-500 mb-4">
-            <Video className="w-6 h-6" />
+        <div className="text-center space-y-3">
+          <Link href="/" className="inline-flex justify-center">
+            <BrandLogo size="lg" />
+          </Link>
+          <div>
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-50">
+              Create your account
+            </h1>
+            <p className="text-sm text-slate-400 mt-1">
+              Get started with IntelMeet in seconds
+            </p>
           </div>
-          <h1 className="text-3xl font-bold tracking-tight mb-2">Create account</h1>
-          <p className="text-muted-foreground">Get started with <IntelMeet></IntelMeet></p>
         </div>
 
-        <div className="bg-card border border-border p-6 sm:p-8 rounded-xl shadow-2xl">
+        <div className="surface-panel border border-white/10 p-6 sm:p-8 rounded-2xl space-y-5">
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="name">Full Name</Label>
-              <Input 
-                id="name" 
-                type="text" 
+              <Label htmlFor="name" className="text-slate-300">
+                Full Name
+              </Label>
+              <Input
+                id="name"
+                type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Jane Doe" 
-                required 
-                className="bg-background"
+                placeholder="Aryan Raj"
+                required
+                className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="email">Email</Label>
-              <Input 
-                id="email" 
-                type="email" 
+              <Label htmlFor="email" className="text-slate-300">
+                Email
+              </Label>
+              <Input
+                id="email"
+                type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@company.com" 
-                required 
-                className="bg-background"
+                placeholder="name@company.com"
+                required
+                className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="password">Password</Label>
-              <Input 
-                id="password" 
-                type="password" 
+              <Label htmlFor="password" className="text-slate-300">
+                Password
+              </Label>
+              <Input
+                id="password"
+                type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                required 
-                className="bg-background"
+                placeholder="At least 6 characters"
+                required
                 minLength={6}
+                className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
               />
             </div>
-            <Button type="submit" className="w-full bg-blue-600 hover:bg-blue-700 text-white" disabled={register.isPending}>
+            <Button
+              type="submit"
+              className="w-full h-11 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold cursor-pointer"
+              disabled={register.isPending}
+            >
               {register.isPending ? "Creating account..." : "Create account"}
+              {!register.isPending && <ArrowRight className="w-4 h-4 ml-1.5" />}
             </Button>
           </form>
-          
-          <div className="mt-6 text-center text-sm text-muted-foreground">
+
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              enterDemo(name || "Guest Host");
+              setLocation("/dashboard");
+            }}
+            className="w-full h-11 rounded-xl border-white/12 bg-white/[0.03] hover:bg-white/[0.07] text-slate-100 font-medium cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 mr-2 text-amber-400" />
+            Skip &amp; Try Instant Demo
+          </Button>
+
+          <div className="text-center text-sm text-slate-400 pt-1">
             Already have an account?{" "}
-            <Link href="/login" className="text-blue-500 hover:text-blue-400 font-medium">
+            <Link href="/login" className="text-teal-400 hover:text-teal-300 font-medium">
               Sign in
             </Link>
           </div>

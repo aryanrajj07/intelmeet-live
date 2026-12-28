@@ -1,21 +1,53 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1" />
-    <title>IntelMeet</title>
-    <meta name="description" content="IntelMeet is a modern video conferencing platform that enables secure meetings, real-time chat, screen sharing, and seamless collaboration." />
+    <meta name="theme-color" content="#0B0F14" />
+    <title>IntelMeet — Modern Video Meetings, Live Chat &amp; Reactions</title>
+    <meta
+      name="description"
+      content="IntelMeet is a modern video conferencing workspace for instant HD meetings, live text chat, emoji reactions, screen sharing, and recordings."
+    />
     <meta name="robots" content="index, follow" />
-    <meta property="og:title" content="IntelMeet" />
-    <meta property="og:description" content="IntelMeet is a modern video conferencing platform that enables secure meetings, real-time chat, screen sharing, and seamless collaboration." />
+    <meta property="og:title" content="IntelMeet — Modern Video Meetings, Live Chat &amp; Reactions" />
+    <meta
+      property="og:description"
+      content="Host instant video meetings with real-time text chat, floating emoji reactions, screen sharing, raised hands, and recordings."
+    />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="IntelMeet" />
-    <meta name="twitter:description" content="IntelMeet is a modern video conferencing platform that enables secure meetings, real-time chat, screen sharing, and seamless collaboration." />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <meta name="twitter:title" content="IntelMeet — Modern Video Meetings, Live Chat &amp; Reactions" />
+    <meta
+      name="twitter:description"
+      content="Host instant video meetings with real-time text chat, floating emoji reactions, screen sharing, raised hands, and recordings."
+    />
+    <link rel="icon" type="image/svg+xml" href="%BASE_URL%favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      // Restore SPA path redirected by GitHub Pages 404.html
+      (function (l) {
+        if (l.search[1] === "/") {
+          var decoded = l.search
+            .slice(1)
+            .split("&")
+            .map(function (s) {
+              return s.replace(/~and~/g, "&");
+            })
+            .join("?");
+          window.history.replaceState(
+            null,
+            null,
+            l.pathname.slice(0, -1) + decoded + l.hash
+          );
+        }
+      })(window.location);
+    </script>
   </head>
   <body>
     <div id="root"></div>

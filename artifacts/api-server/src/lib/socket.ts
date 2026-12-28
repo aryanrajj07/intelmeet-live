@@ -72,11 +72,34 @@ export function initSocket(httpServer: HttpServer): SocketServer {
       }
     });
 
-    // ── Chat ─────────────────────────────────────────────────────────
-    socket.on("chat-message", (msg: { roomCode: string; sender: string; text: string; time: string }) => {
-      // Broadcast to others in the room (sender already adds it locally)
-      socket.to(msg.roomCode).emit("chat-message", { sender: msg.sender, text: msg.text, time: msg.time });
-    });
+    // ── Chat & Emoji Reactions ───────────────────────────────────────
+    socket.on(
+      "chat-message",
+      (msg: { roomCode: string; id?: string; senderId?: string; sender: string; text: string; time: string }) => {
+        // Broadcast to others in the room (sender already adds it locally)
+        socket.to(msg.roomCode).emit("chat-message", {
+          id: msg.id,
+          senderId: msg.senderId,
+          sender: msg.sender,
+          text: msg.text,
+          time: msg.time,
+        });
+      }
+    );
+
+    socket.on(
+      "emoji-reaction",
+      ({ roomCode, emoji, userId, userName }: { roomCode: string; emoji: string; userId: string; userName: string }) => {
+        socket.to(roomCode).emit("emoji-reaction", { emoji, userId, userName });
+      }
+    );
+
+    socket.on(
+      "message-reaction",
+      ({ roomCode, msgId, emoji, userId }: { roomCode: string; msgId: string; emoji: string; userId: string }) => {
+        socket.to(roomCode).emit("message-reaction", { msgId, emoji, userId });
+      }
+    );
 
     // ── Screen sharing ────────────────────────────────────────────────
     socket.on("screen-share-started", ({ roomCode, userId, userName }: { roomCode: string; userId: string; userName: string }) => {
