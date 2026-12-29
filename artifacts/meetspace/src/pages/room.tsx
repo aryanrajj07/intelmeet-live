@@ -24,6 +24,7 @@ import {
   Sparkles,
   UserPlus,
   AlertCircle,
+  MoreVertical,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -232,8 +233,11 @@ export default function Room() {
   const [isRecording, setIsRecording] = useState(false);
   const [meetingTime, setMeetingTime] = useState(0);
 
-  // Side panel, chat, emojis, notes
-  const [sideTab, setSideTab] = useState<SideTab | null>("chat");
+  // Side panel, chat, emojis, notes (start closed on mobile so video + Leave dock show immediately)
+  const [sideTab, setSideTab] = useState<SideTab | null>(() =>
+    typeof window !== "undefined" && window.innerWidth >= 640 ? "chat" : null
+  );
+  const [showMobileMore, setShowMobileMore] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [localMessages, setLocalMessages] = useState<ChatMsg[]>(() => [
     {
@@ -1378,7 +1382,7 @@ export default function Room() {
     participantEntries.filter(([, p]) => p.isHandRaised).length + (isHandRaised ? 1 : 0);
 
   return (
-    <div className="h-screen w-full bg-[#090D12] text-slate-100 flex overflow-hidden">
+    <div className="h-[100dvh] w-full bg-[#090D12] text-slate-100 flex overflow-hidden">
       {/* Hand-raise notifications */}
       <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 pointer-events-none">
         {handNotifications.map((n) => (
@@ -1591,16 +1595,19 @@ export default function Room() {
         </div>
 
         {/* Bottom Floating Control Dock */}
-        <footer className="pb-4 pt-2 px-3 sm:px-6 flex items-center justify-center relative z-20 shrink-0">
+        <footer className="pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 px-2.5 sm:px-6 flex items-center justify-center relative z-20 shrink-0">
           {showReactionBar && (
-            <div className="absolute bottom-20 left-1/2 -translate-x-1/2 surface-glass border border-white/12 rounded-full px-2.5 py-2 flex items-center gap-1 shadow-2xl">
+            <div className="absolute bottom-[74px] sm:bottom-20 left-1/2 -translate-x-1/2 surface-glass border border-white/12 rounded-2xl sm:rounded-full px-2.5 py-2 grid grid-cols-4 sm:flex items-center gap-1 shadow-2xl">
               {QUICK_REACTIONS.map((r) => (
                 <button
                   key={r.emoji}
                   type="button"
-                  onClick={() => sendEmojiReaction(r.emoji)}
+                  onClick={() => {
+                    sendEmojiReaction(r.emoji);
+                    if (window.innerWidth < 640) setShowReactionBar(false);
+                  }}
                   title={r.label}
-                  className="w-10 h-10 rounded-full hover:bg-white/[0.12] hover:scale-125 active:scale-95 transition-all flex items-center justify-center text-2xl cursor-pointer"
+                  className="w-11 h-11 sm:w-10 sm:h-10 rounded-full hover:bg-white/[0.12] hover:scale-125 active:scale-95 transition-all flex items-center justify-center text-2xl cursor-pointer"
                 >
                   {r.emoji}
                 </button>
@@ -1608,7 +1615,163 @@ export default function Room() {
             </div>
           )}
 
-          <div className="surface-glass rounded-full border border-white/10 px-2.5 sm:px-4 py-2 flex items-center gap-1.5 sm:gap-2.5 shadow-2xl overflow-x-auto max-w-full">
+          {/* Mobile "More" Controls Popover */}
+          {showMobileMore && (
+            <>
+              <div
+                className="fixed inset-0 z-30 sm:hidden bg-black/40"
+                onClick={() => setShowMobileMore(false)}
+              />
+              <div className="sm:hidden absolute bottom-[74px] left-3 right-3 z-40 surface-glass border border-white/12 rounded-2xl p-3 shadow-2xl grid grid-cols-3 gap-2">
+                <MobileMoreItem
+                  active={isHandRaised}
+                  activeClass="bg-amber-400/20 text-amber-200 border-amber-400/40"
+                  onClick={() => {
+                    toggleHandRaise();
+                    setShowMobileMore(false);
+                  }}
+                  icon={<Hand className="w-5 h-5" />}
+                  label={isHandRaised ? "Lower Hand" : "Raise Hand"}
+                />
+                <MobileMoreItem
+                  active={sideTab === "people"}
+                  activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
+                  onClick={() => {
+                    setSideTab("people");
+                    setShowMobileMore(false);
+                  }}
+                  icon={<Users className="w-5 h-5" />}
+                  label={`People (${participantCount})`}
+                />
+                <MobileMoreItem
+                  active={sideTab === "notes"}
+                  activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
+                  onClick={() => {
+                    setSideTab("notes");
+                    setShowMobileMore(false);
+                  }}
+                  icon={<FileText className="w-5 h-5" />}
+                  label="Notes"
+                />
+                <MobileMoreItem
+                  active={isScreenSharing}
+                  activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
+                  onClick={() => {
+                    void toggleScreenShare();
+                    setShowMobileMore(false);
+                  }}
+                  icon={isScreenSharing ? <MonitorX className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
+                  label={isScreenSharing ? "Stop Share" : "Share"}
+                />
+                <MobileMoreItem
+                  active={isRecording}
+                  activeClass="bg-red-500/25 text-red-200 border-red-400/40"
+                  onClick={() => {
+                    if (isRecording) stopRecording();
+                    else startRecording();
+                    setShowMobileMore(false);
+                  }}
+                  icon={
+                    isRecording ? (
+                      <Square className="w-4 h-4 fill-current text-red-400" />
+                    ) : (
+                      <Circle className="w-4 h-4 text-red-400 fill-red-400" />
+                    )
+                  }
+                  label={isRecording ? "Stop Rec" : "Record"}
+                />
+                <MobileMoreItem
+                  active={linkCopied}
+                  activeClass="bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
+                  onClick={() => {
+                    copyMeetingLink();
+                    setShowMobileMore(false);
+                  }}
+                  icon={linkCopied ? <Check className="w-5 h-5" /> : <Link2 className="w-5 h-5" />}
+                  label={linkCopied ? "Copied!" : "Invite"}
+                />
+              </div>
+            </>
+          )}
+
+          {/* Compact Mobile Dock (no horizontal scroll, Leave always visible!) */}
+          <div className="sm:hidden surface-glass rounded-full border border-white/10 px-2 py-2 flex items-center justify-between gap-1.5 w-full max-w-md shadow-2xl">
+            <DockButton
+              onClick={toggleMute}
+              active={!isMuted}
+              activeClass="bg-white/[0.09] text-slate-100"
+              inactiveClass="bg-red-500/90 text-white"
+              title={isMuted ? "Unmute" : "Mute"}
+            >
+              {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </DockButton>
+
+            <DockButton
+              onClick={toggleVideo}
+              active={!isVideoOff}
+              activeClass="bg-white/[0.09] text-slate-100"
+              inactiveClass="bg-red-500/90 text-white"
+              title={isVideoOff ? "Turn on camera" : "Turn off camera"}
+            >
+              {isVideoOff ? <VideoOff className="w-4 h-4" /> : <VideoIcon className="w-4 h-4" />}
+            </DockButton>
+
+            <DockButton
+              onClick={() => {
+                setShowMobileMore(false);
+                setShowReactionBar((v) => !v);
+              }}
+              active={showReactionBar}
+              activeClass="bg-amber-400 text-slate-950"
+              inactiveClass="bg-white/[0.09] text-slate-100"
+              title="Emoji reaction"
+            >
+              <Smile className="w-4 h-4" />
+            </DockButton>
+
+            <DockButton
+              onClick={() => {
+                setShowReactionBar(false);
+                setShowMobileMore(false);
+                setSideTab("chat");
+              }}
+              active={sideTab === "chat"}
+              activeClass="bg-teal-500/25 text-teal-300 ring-1 ring-teal-400/40"
+              inactiveClass="bg-white/[0.09] text-slate-100"
+              title="Chat"
+              badge={unreadCount > 0 ? unreadCount : undefined}
+              badgeColor="bg-teal-400 text-slate-950"
+            >
+              <MessageSquare className="w-4 h-4" />
+            </DockButton>
+
+            <DockButton
+              onClick={() => {
+                setShowReactionBar(false);
+                setShowMobileMore((v) => !v);
+              }}
+              active={showMobileMore}
+              activeClass="bg-teal-500/25 text-teal-300 ring-1 ring-teal-400/40"
+              inactiveClass="bg-white/[0.09] text-slate-100"
+              title="More controls"
+              badge={raisedHandCount > 0 ? raisedHandCount : undefined}
+              badgeColor="bg-amber-400 text-slate-950"
+            >
+              <MoreVertical className="w-4 h-4" />
+            </DockButton>
+
+            <Button
+              onClick={leaveMeeting}
+              aria-label="Leave meeting"
+              className="rounded-full h-10 px-3.5 bg-red-600 hover:bg-red-500 active:scale-95 text-white font-semibold text-xs cursor-pointer shrink-0 shadow-lg shadow-red-950/50"
+            >
+              <PhoneOff className="w-4 h-4 mr-1" />
+              Leave
+            </Button>
+          </div>
+
+          {/* Full Desktop Dock */}
+          <div className="hidden sm:flex surface-glass rounded-full border border-white/10 px-4 py-2 items-center gap-2.5 shadow-2xl max-w-full">
             <DockButton
               onClick={toggleMute}
               active={!isMuted}
@@ -1616,7 +1779,7 @@ export default function Room() {
               inactiveClass="bg-red-500/90 hover:bg-red-500 text-white"
               title={isMuted ? "Unmute (M)" : "Mute (M)"}
             >
-              {isMuted ? <MicOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <Mic className="w-4 h-4 sm:w-5 sm:h-5" />}
+              {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
             </DockButton>
 
             <DockButton
@@ -1626,10 +1789,10 @@ export default function Room() {
               inactiveClass="bg-red-500/90 hover:bg-red-500 text-white"
               title={isVideoOff ? "Turn on camera (V)" : "Turn off camera (V)"}
             >
-              {isVideoOff ? <VideoOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <VideoIcon className="w-4 h-4 sm:w-5 sm:h-5" />}
+              {isVideoOff ? <VideoOff className="w-5 h-5" /> : <VideoIcon className="w-5 h-5" />}
             </DockButton>
 
-            <div className="w-px h-6 bg-white/10 mx-0.5 hidden sm:block" />
+            <div className="w-px h-6 bg-white/10 mx-0.5" />
 
             <DockButton
               onClick={() => void toggleScreenShare()}
@@ -1638,7 +1801,7 @@ export default function Room() {
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
               title={isScreenSharing ? "Stop sharing" : "Share screen"}
             >
-              {isScreenSharing ? <MonitorX className="w-4 h-4 sm:w-5 sm:h-5" /> : <MonitorUp className="w-4 h-4 sm:w-5 sm:h-5" />}
+              {isScreenSharing ? <MonitorX className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
             </DockButton>
 
             <DockButton
@@ -1648,7 +1811,7 @@ export default function Room() {
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
               title="Send emoji reaction (R)"
             >
-              <Smile className="w-4 h-4 sm:w-5 sm:h-5" />
+              <Smile className="w-5 h-5" />
             </DockButton>
 
             <DockButton
@@ -1658,7 +1821,7 @@ export default function Room() {
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
               title={isHandRaised ? "Lower hand (H)" : "Raise hand (H)"}
             >
-              <Hand className="w-4 h-4 sm:w-5 sm:h-5" />
+              <Hand className="w-5 h-5" />
             </DockButton>
 
             <DockButton
@@ -1671,7 +1834,7 @@ export default function Room() {
               {isRecording ? <Square className="w-4 h-4 fill-current" /> : <Circle className="w-4 h-4 text-red-400 fill-red-400" />}
             </DockButton>
 
-            <div className="w-px h-6 bg-white/10 mx-0.5 hidden sm:block" />
+            <div className="w-px h-6 bg-white/10 mx-0.5" />
 
             <DockButton
               onClick={() => setSideTab((cur) => (cur === "people" ? null : "people"))}
@@ -1682,7 +1845,7 @@ export default function Room() {
               badge={raisedHandCount > 0 ? raisedHandCount : undefined}
               badgeColor="bg-amber-400 text-slate-950"
             >
-              <Users className="w-4 h-4 sm:w-5 sm:h-5" />
+              <Users className="w-5 h-5" />
             </DockButton>
 
             <DockButton
@@ -1694,7 +1857,7 @@ export default function Room() {
               badge={unreadCount > 0 ? unreadCount : undefined}
               badgeColor="bg-teal-400 text-slate-950"
             >
-              <MessageSquare className="w-4 h-4 sm:w-5 sm:h-5" />
+              <MessageSquare className="w-5 h-5" />
             </DockButton>
 
             <DockButton
@@ -1704,15 +1867,15 @@ export default function Room() {
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
               title="Meeting notes"
             >
-              <FileText className="w-4 h-4 sm:w-5 sm:h-5" />
+              <FileText className="w-5 h-5" />
             </DockButton>
 
             <Button
               onClick={leaveMeeting}
-              className="rounded-full h-10 sm:h-11 px-4 sm:px-5 bg-red-600 hover:bg-red-500 text-white font-semibold text-xs sm:text-sm ml-1 cursor-pointer shrink-0"
+              className="rounded-full h-11 px-5 bg-red-600 hover:bg-red-500 text-white font-semibold text-sm ml-1 cursor-pointer shrink-0"
             >
-              <PhoneOff className="w-4 h-4 sm:mr-1.5" />
-              <span className="hidden sm:inline">Leave</span>
+              <PhoneOff className="w-4 h-4 mr-1.5" />
+              Leave
             </Button>
           </div>
         </footer>
@@ -1720,7 +1883,7 @@ export default function Room() {
 
       {/* Side Drawer */}
       {sideTab && (
-        <aside className="fixed inset-0 sm:static sm:w-[340px] lg:w-[360px] bg-[#0E141C] border-l border-white/[0.08] flex flex-col z-40 shrink-0">
+        <aside className="fixed inset-0 h-[100dvh] sm:h-auto sm:static sm:w-[340px] lg:w-[360px] bg-[#0E141C] border-l border-white/[0.08] flex flex-col z-40 shrink-0">
           <div className="h-14 px-3 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-xl">
               <SideTabBtn
@@ -1742,14 +1905,25 @@ export default function Room() {
               />
             </div>
 
-            <button
-              type="button"
-              onClick={() => setSideTab(null)}
-              className="w-8 h-8 rounded-lg hover:bg-white/[0.07] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
-              aria-label="Close panel"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={leaveMeeting}
+                className="sm:hidden h-8 px-2.5 rounded-full bg-red-600/90 hover:bg-red-500 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                aria-label="Leave meeting"
+              >
+                <PhoneOff className="w-3 h-3" />
+                Leave
+              </button>
+              <button
+                type="button"
+                onClick={() => setSideTab(null)}
+                className="w-8 h-8 rounded-lg hover:bg-white/[0.07] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+                aria-label="Close panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {sideTab === "chat" && (
@@ -1868,10 +2042,11 @@ export default function Room() {
                 </div>
               </ScrollArea>
 
-              <div className="p-3 border-t border-white/[0.07] bg-[#0B1016] space-y-2 relative">
+              <div className="p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/[0.07] bg-[#0B1016] space-y-2 relative">
                 {showEmojiPicker && (
-                  <div className="absolute bottom-[104px] right-3 z-50">
+                  <div className="absolute bottom-[104px] left-3 right-3 sm:left-auto sm:right-3 z-50">
                     <EmojiPickerPanel
+                      className="w-full sm:w-72"
                       onSelect={(emoji) => setChatMessage((prev) => `${prev}${emoji}`)}
                     />
                   </div>
@@ -2265,6 +2440,35 @@ function SideTabBtn({
           {count}
         </span>
       )}
+    </button>
+  );
+}
+
+function MobileMoreItem({
+  icon,
+  label,
+  onClick,
+  active,
+  activeClass,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  active: boolean;
+  activeClass: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex flex-col items-center justify-center gap-1.5 py-3 px-2 rounded-xl border text-[11px] font-medium transition-colors cursor-pointer ${
+        active
+          ? activeClass
+          : "bg-white/[0.04] border-white/[0.08] text-slate-200 hover:bg-white/[0.08]"
+      }`}
+    >
+      {icon}
+      <span className="truncate max-w-full">{label}</span>
     </button>
   );
 }
