@@ -33,7 +33,7 @@ jobs:
           cache: "pnpm"
 
       - name: Install workspace dependencies
-        run: pnpm install --filter @workspace/meetspace... --no-frozen-lockfile
+        run: pnpm install --filter @workspace/meetspace... --no-frozen-lockfile --ignore-scripts
 
       - name: Build meetspace for GitHub Pages
         env:

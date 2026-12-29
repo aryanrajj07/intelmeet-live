@@ -4,8 +4,11 @@
     <meta charset="utf-8" />
     <title>IntelMeet</title>
     <script>
-      // Single Page App redirect for GitHub Pages subpath hosting
-      var pathSegmentsToKeep = window.location.pathname.startsWith("/IntelMeet/") ? 1 : 0;
+      // Single Page App redirect for GitHub Pages subpath hosting (works for any repo name)
+      var segments = window.location.pathname.split("/").filter(Boolean);
+      var isGithubPagesProject =
+        window.location.hostname.endsWith(".github.io") && segments.length > 0;
+      var pathSegmentsToKeep = isGithubPagesProject ? 1 : 0;
       var l = window.location;
       l.replace(
         l.protocol +
