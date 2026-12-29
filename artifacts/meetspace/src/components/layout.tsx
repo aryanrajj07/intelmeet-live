@@ -2,6 +2,7 @@ import { ReactNode, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { useAuth } from "@/hooks/use-auth";
 import { BrandLogo } from "@/components/brand-logo";
+import { GoogleSignInButton } from "@/components/google-button";
 import {
   LayoutDashboard,
   FolderClock,
@@ -14,10 +15,19 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { avatarColorFor, createLocalMeeting } from "@/lib/demo-store";
+import { createCloudMeeting } from "@/lib/firestore-meetings";
 
 export function AppLayout({ children }: { children: ReactNode }) {
   const [location, setLocation] = useLocation();
-  const { logout, user, isDemo, enterDemo } = useAuth();
+  const {
+    logout,
+    user,
+    isFirebaseAuth,
+    isDemo,
+    enterDemo,
+    signInWithGoogle,
+    signingInGoogle,
+  } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const navItems = [
@@ -26,10 +36,18 @@ export function AppLayout({ children }: { children: ReactNode }) {
     { href: "/profile", label: "Profile", icon: User },
   ];
 
-  const handleQuickStart = () => {
-    const activeUser = user || enterDemo("Guest Host");
-    const meeting = createLocalMeeting({ title: "Instant Meeting", host: activeUser });
+  const handleQuickStart = async () => {
     setMobileOpen(false);
+    if (isFirebaseAuth && user) {
+      const created = await createCloudMeeting(
+        { uid: user.id, displayName: user.name, photoURL: user.avatarUrl || "" },
+        "Instant Video Meeting"
+      );
+      setLocation(`/room/${created.roomCode}`);
+      return;
+    }
+    const activeUser = user || enterDemo("Guest Host");
+    const meeting = createLocalMeeting({ title: "Instant Video Meeting", host: activeUser });
     setLocation(`/room/${meeting.roomCode}`);
   };
 
@@ -93,30 +111,50 @@ export function AppLayout({ children }: { children: ReactNode }) {
         </nav>
 
         <div className="p-3.5 border-t border-white/[0.07] space-y-2.5">
-          {isDemo && (
-            <div className="px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/20 text-[11px] text-amber-300/95 font-medium flex items-center gap-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-              Local Browser Mode
+          {isFirebaseAuth ? (
+            <div className="px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-400/20 text-[11px] text-emerald-300 font-medium flex items-center gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              Google Account Synced
             </div>
-          )}
+          ) : isDemo ? (
+            <GoogleSignInButton
+              onClick={signInWithGoogle}
+              loading={signingInGoogle}
+              size="sm"
+              variant="outline"
+              label="Sign in with Google"
+              className="w-full h-9 text-xs"
+            />
+          ) : null}
 
           <div className="flex items-center gap-2.5 px-2 py-1.5">
-            <div
-              className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${avatarColorFor(
-                displayName
-              )}`}
-            >
-              {initials}
-            </div>
+            {user?.avatarUrl ? (
+              <img
+                src={user.avatarUrl}
+                alt={displayName}
+                className="w-8 h-8 rounded-full object-cover shrink-0 border border-white/10"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <div
+                className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${avatarColorFor(
+                  displayName
+                )}`}
+              >
+                {initials}
+              </div>
+            )}
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium text-slate-100 truncate">{displayName}</p>
-              <p className="text-[11px] text-slate-500 truncate">{user?.email || "guest@intelmeet.demo"}</p>
+              <p className="text-[11px] text-slate-500 truncate">
+                {user?.email || "guest@intelmeet.demo"}
+              </p>
             </div>
           </div>
 
           <button
             type="button"
-            onClick={logout}
+            onClick={() => void logout()}
             className="flex items-center gap-3 px-3.5 py-2 w-full rounded-xl text-sm font-medium text-slate-400 hover:bg-white/[0.05] hover:text-red-300 transition-colors cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
@@ -180,11 +218,21 @@ export function AppLayout({ children }: { children: ReactNode }) {
               <Home className="w-5 h-5" />
               Landing Page
             </Link>
+            {!isFirebaseAuth && (
+              <GoogleSignInButton
+                onClick={async () => {
+                  await signInWithGoogle();
+                  setMobileOpen(false);
+                }}
+                loading={signingInGoogle}
+                className="w-full h-11 mt-2"
+              />
+            )}
             <button
               type="button"
               onClick={() => {
                 setMobileOpen(false);
-                logout();
+                void logout();
               }}
               className="flex items-center gap-3 px-4 py-3 w-full rounded-xl text-base font-medium text-red-400 hover:bg-red-500/10"
             >

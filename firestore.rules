@@ -1,0 +1,334 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - /users/{userId}: uid (immutable), displayName (1..80), photoURL (optional Google HTTPS URL <= 1024), createdAt (server time, immutable). PII-free.
+// - /meetings/{roomCode}: roomCode (8..32, ^[A-Z0-9-]+$, immutable, matches doc ID), title (1..160), hostId (immutable), hostName (1..80, immutable), status ('active'|'scheduled'|'ended'|'deleted'), scheduledAt (optional string <= 64 or null), memberIds (unique UIDs 1..100), bannedIds (optional unique UIDs <= 500, host-managed), createdAt (server time, immutable), updatedAt (server time). Soft-deleted only.
+// - /meetings/{roomCode}/meta/notes: content (string <= 10000), updatedBy (uid), updatedAt (server time). Member-only shared notes.
+// - /meetings/{roomCode}/participants/{userId}: uid (immutable, matches doc ID), displayName (1..80), photoURL (optional Google HTTPS URL <= 1024), audioEnabled (bool), videoEnabled (bool), isHandRaised (bool), isScreenSharing (bool), joinedAt (server time, immutable), updatedAt (server time).
+// - /meetings/{roomCode}/messages/{messageId}: messageId matches ^[A-Za-z0-9_-]{1,128}$, senderId (immutable), senderName (1..80), text (1..2000), time (1..20), createdAt (server time, immutable).
+// - /meetings/{roomCode}/messageReactions/{reactionId}: exact ID '${messageId}_${userId}_${emojiIdx}', messageId exists, userId (immutable), emoji (allowlisted), createdAt (server time, immutable).
+// - /meetings/{roomCode}/reactions/{reactionId}: senderId (immutable), senderName (1..80), emoji (allowlisted), createdAt (server time, immutable).
+// - /meetings/{roomCode}/signals/{signalId}: fromUid (immutable), toUid (must be in meeting memberIds), type ('offer'|'answer'|'candidate'), channel ('camera'|'screen'), payload (1..20000), createdAt (server time, immutable).
+//
+// Access Matrix:
+// - /users/{userId}: get/create/update/delete: owner only; list: denied.
+// - /meetings/{roomCode}: get: authenticated (null-safe for join-by-code; deleted denied); list: host or member (status in active/scheduled/ended); create: authenticated (hostId == uid, memberIds == [uid], bannedIds empty/omitted, status in active/scheduled); update: host (title/status/scheduledAt/memberIds/bannedIds/updatedAt), joining user (self-append to active meeting if not banned + updatedAt), leaving non-host member (self-remove from memberIds + updatedAt); delete: denied (soft-delete).
+// - /meetings/{roomCode}/meta/notes: get/create/update: meeting member; list/delete: denied.
+// - /meetings/{roomCode}/participants/{userId}: get/list (limit <= 100): meeting members; create/update: owner who is open meeting member; delete: owner or host.
+// - /meetings/{roomCode}/messages/{messageId}: get/list (limit <= 200): meeting members; create: open meeting member (senderId == uid); update: denied; delete: sender or host (while meeting not deleted).
+// - /meetings/{roomCode}/messageReactions/{reactionId}: get/list (limit <= 200): meeting members; create: open meeting member (userId == uid, message exists, exact ID bound to emoji, allowlisted); update: denied; delete: owner or host (while meeting not deleted).
+// - /meetings/{roomCode}/reactions/{reactionId}: get/list (limit <= 50): meeting members; create: open meeting member (senderId == uid, allowlisted); update: denied; delete: sender or host (while meeting not deleted).
+// - /meetings/{roomCode}/signals/{signalId}: get/list (limit <= 50): meeting members involved (fromUid == uid || toUid == uid); create: open meeting member (fromUid == uid, toUid in memberIds); update: denied; delete: fromUid, toUid, or host.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isOptionalGooglePhotoUrl(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] == ''
+        || (data[field] is string
+            && data[field].size() <= 1024
+            && data[field].matches('^https://lh3[.]googleusercontent[.]com/.*'));
+    }
+
+    function meetingPath(roomCode) {
+      return /databases/$(database)/documents/meetings/$(roomCode);
+    }
+
+    function meetingExistsAndNotDeleted(roomCode) {
+      return exists(meetingPath(roomCode))
+        && get(meetingPath(roomCode)).data.status != 'deleted';
+    }
+
+    function isMeetingMember(roomCode) {
+      return isAuthenticated()
+        && meetingExistsAndNotDeleted(roomCode)
+        && request.auth.uid in get(meetingPath(roomCode)).data.memberIds;
+    }
+
+    function isOpenMeetingMember(roomCode) {
+      return isAuthenticated()
+        && exists(meetingPath(roomCode))
+        && get(meetingPath(roomCode)).data.status in ['active', 'scheduled']
+        && request.auth.uid in get(meetingPath(roomCode)).data.memberIds;
+    }
+
+    function isMeetingHost(roomCode) {
+      return isAuthenticated()
+        && meetingExistsAndNotDeleted(roomCode)
+        && get(meetingPath(roomCode)).data.hostId == request.auth.uid;
+    }
+
+    function isValidUser(data) {
+      return hasRequiredFields(['uid', 'displayName', 'createdAt'])
+        && hasOnlyAllowedFields(['uid', 'displayName', 'photoURL', 'createdAt'])
+        && data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 80
+        && isOptionalGooglePhotoUrl(data, 'photoURL')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBannedList(data) {
+      return !('bannedIds' in data)
+        || (data.bannedIds is list
+            && data.bannedIds.size() <= 500
+            && data.bannedIds.size() == data.bannedIds.toSet().size()
+            && !(data.hostId in data.bannedIds));
+    }
+
+    function isValidMeeting(data, roomCode) {
+      return hasRequiredFields(['roomCode', 'title', 'hostId', 'hostName', 'status', 'memberIds', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['roomCode', 'title', 'hostId', 'hostName', 'status', 'scheduledAt', 'memberIds', 'bannedIds', 'createdAt', 'updatedAt'])
+        && data.roomCode is string && data.roomCode == roomCode
+        && data.roomCode.size() >= 8 && data.roomCode.size() <= 32
+        && data.roomCode.matches('^[A-Z0-9-]+$')
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 160
+        && data.hostId is string && data.hostId.size() > 0 && data.hostId.size() <= 128
+        && data.hostName is string && data.hostName.size() > 0 && data.hostName.size() <= 80
+        && data.status in ['active', 'scheduled', 'ended', 'deleted']
+        && (!('scheduledAt' in data) || data.scheduledAt == null || (data.scheduledAt is string && data.scheduledAt.size() <= 64))
+        && data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 100
+        && data.memberIds.size() == data.memberIds.toSet().size()
+        && data.hostId in data.memberIds
+        && isValidBannedList(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isSelfAppendingMember() {
+      return resource.data.status == 'active'
+        && !(request.auth.uid in resource.data.memberIds)
+        && !(request.auth.uid in resource.data.get('bannedIds', []))
+        && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
+        && request.resource.data.memberIds.size() == request.resource.data.memberIds.toSet().size()
+        && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().union([request.auth.uid].toSet());
+    }
+
+    function isSelfRemovingMember() {
+      return request.auth.uid != resource.data.hostId
+        && (request.auth.uid in resource.data.memberIds)
+        && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+        && request.resource.data.memberIds.toSet() == resource.data.memberIds.toSet().difference([request.auth.uid].toSet());
+    }
+
+    function isHostManagingMembers() {
+      return resource.data.hostId == request.auth.uid
+        && request.resource.data.memberIds.toSet().hasAll([resource.data.hostId].toSet())
+        && resource.data.memberIds.toSet().hasAll(request.resource.data.memberIds.toSet())
+        && request.resource.data.get('bannedIds', []).toSet().hasAll(resource.data.get('bannedIds', []).toSet());
+    }
+
+    function isValidNotes(data) {
+      return hasRequiredFields(['content', 'updatedBy', 'updatedAt'])
+        && hasOnlyAllowedFields(['content', 'updatedBy', 'updatedAt'])
+        && data.content is string && data.content.size() <= 10000
+        && data.updatedBy is string && data.updatedBy == request.auth.uid
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidParticipant(data, userId) {
+      return hasRequiredFields(['uid', 'displayName', 'audioEnabled', 'videoEnabled', 'isHandRaised', 'isScreenSharing', 'joinedAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['uid', 'displayName', 'photoURL', 'audioEnabled', 'videoEnabled', 'isHandRaised', 'isScreenSharing', 'joinedAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 80
+        && isOptionalGooglePhotoUrl(data, 'photoURL')
+        && data.audioEnabled is bool
+        && data.videoEnabled is bool
+        && data.isHandRaised is bool
+        && data.isScreenSharing is bool
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidMessage(data) {
+      return hasRequiredFields(['senderId', 'senderName', 'text', 'time', 'createdAt'])
+        && hasOnlyAllowedFields(['senderId', 'senderName', 'text', 'time', 'createdAt'])
+        && data.senderId is string && data.senderId == request.auth.uid && data.senderId.size() <= 128
+        && data.senderName is string && data.senderName.size() > 0 && data.senderName.size() <= 80
+        && data.text is string && data.text.size() > 0 && data.text.size() <= 2000
+        && data.time is string && data.time.size() > 0 && data.time.size() <= 20
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isAllowedMessageEmoji(emoji) {
+      return emoji in ['👍', '❤️', '😂', '🎉', '🔥', '👀'];
+    }
+
+    function isAllowedFloatingEmoji(emoji) {
+      return emoji in ['👍', '❤️', '😂', '👏', '🎉', '🔥', '😮', '💯'];
+    }
+
+    function isExactMessageReactionId(reactionId, messageId, emoji) {
+      return (emoji == '👍' && reactionId == messageId + '_' + request.auth.uid + '_0')
+        || (emoji == '❤️' && reactionId == messageId + '_' + request.auth.uid + '_1')
+        || (emoji == '😂' && reactionId == messageId + '_' + request.auth.uid + '_2')
+        || (emoji == '🎉' && reactionId == messageId + '_' + request.auth.uid + '_3')
+        || (emoji == '🔥' && reactionId == messageId + '_' + request.auth.uid + '_4')
+        || (emoji == '👀' && reactionId == messageId + '_' + request.auth.uid + '_5');
+    }
+
+    function isValidMessageReaction(data) {
+      return hasRequiredFields(['messageId', 'userId', 'emoji', 'createdAt'])
+        && hasOnlyAllowedFields(['messageId', 'userId', 'emoji', 'createdAt'])
+        && data.messageId is string && data.messageId.matches('^[A-Za-z0-9_-]{1,128}$')
+        && data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128
+        && data.emoji is string && isAllowedMessageEmoji(data.emoji)
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidFloatingReaction(data) {
+      return hasRequiredFields(['senderId', 'senderName', 'emoji', 'createdAt'])
+        && hasOnlyAllowedFields(['senderId', 'senderName', 'emoji', 'createdAt'])
+        && data.senderId is string && data.senderId == request.auth.uid && data.senderId.size() <= 128
+        && data.senderName is string && data.senderName.size() > 0 && data.senderName.size() <= 80
+        && data.emoji is string && isAllowedFloatingEmoji(data.emoji)
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    function isValidSignal(data) {
+      return hasRequiredFields(['fromUid', 'toUid', 'type', 'channel', 'payload', 'createdAt'])
+        && hasOnlyAllowedFields(['fromUid', 'toUid', 'type', 'channel', 'payload', 'createdAt'])
+        && data.fromUid is string && data.fromUid == request.auth.uid && data.fromUid.size() <= 128
+        && data.toUid is string && data.toUid.size() > 0 && data.toUid.size() <= 128
+        && data.fromUid != data.toUid
+        && data.type in ['offer', 'answer', 'candidate']
+        && data.channel in ['camera', 'screen']
+        && data.payload is string && data.payload.size() > 0 && data.payload.size() <= 20000
+        && data.createdAt is timestamp && data.createdAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.createdAt == request.time
+        && isValidUser(request.resource.data);
+      allow update: if isOwner(userId)
+        && isValidUser(request.resource.data)
+        && areImmutableFieldsUnchanged(['uid', 'createdAt']);
+      allow delete: if isOwner(userId);
+    }
+
+    match /meetings/{roomCode} {
+      // Null-safe so non-existent roomCodes return exists() == false instead of PERMISSION_DENIED.
+      allow get: if isAuthenticated() && (resource == null || resource.data.status != 'deleted');
+      allow list: if isAuthenticated()
+        && resource.data.status in ['active', 'scheduled', 'ended']
+        && (resource.data.hostId == request.auth.uid || request.auth.uid in resource.data.memberIds);
+      allow create: if isAuthenticated()
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.memberIds == [request.auth.uid]
+        && request.resource.data.get('bannedIds', []).size() == 0
+        && request.resource.data.status in ['active', 'scheduled']
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isValidMeeting(request.resource.data, roomCode);
+      allow update: if isAuthenticated()
+        && resource.data.status != 'deleted'
+        && request.resource.data.updatedAt == request.time
+        && isValidMeeting(request.resource.data, roomCode)
+        && areImmutableFieldsUnchanged(['roomCode', 'hostId', 'hostName', 'createdAt'])
+        && (
+          (resource.data.hostId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'status', 'scheduledAt', 'updatedAt']))
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'bannedIds', 'updatedAt'])
+            && isHostManagingMembers())
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
+            && (isSelfAppendingMember() || isSelfRemovingMember()))
+        );
+      // Soft-delete via status = 'deleted' prevents orphaned subcollection leaks across reused roomCodes.
+      allow delete: if false;
+
+      match /meta/{docId} {
+        allow get: if docId == 'notes' && isMeetingMember(roomCode);
+        allow list: if false;
+        allow create, update: if docId == 'notes'
+          && isMeetingMember(roomCode)
+          && isValidNotes(request.resource.data);
+        allow delete: if false;
+      }
+
+      match /participants/{userId} {
+        allow get: if isMeetingMember(roomCode);
+        allow list: if isMeetingMember(roomCode) && request.query.limit <= 100;
+        allow create: if isOwner(userId)
+          && isOpenMeetingMember(roomCode)
+          && request.resource.data.joinedAt == request.time
+          && isValidParticipant(request.resource.data, userId);
+        allow update: if isOwner(userId)
+          && isOpenMeetingMember(roomCode)
+          && isValidParticipant(request.resource.data, userId)
+          && areImmutableFieldsUnchanged(['uid', 'joinedAt']);
+        allow delete: if isOwner(userId) || isMeetingHost(roomCode);
+      }
+
+      match /messages/{messageId} {
+        allow get: if isMeetingMember(roomCode);
+        allow list: if isMeetingMember(roomCode) && request.query.limit <= 200;
+        allow create: if isOpenMeetingMember(roomCode)
+          && messageId.matches('^[A-Za-z0-9_-]{1,128}$')
+          && isValidMessage(request.resource.data);
+        allow update: if false;
+        allow delete: if meetingExistsAndNotDeleted(roomCode)
+          && (resource.data.senderId == request.auth.uid || isMeetingHost(roomCode));
+      }
+
+      match /messageReactions/{reactionId} {
+        allow get: if isMeetingMember(roomCode);
+        allow list: if isMeetingMember(roomCode) && request.query.limit <= 200;
+        allow create: if isOpenMeetingMember(roomCode)
+          && isValidMessageReaction(request.resource.data)
+          && exists(/databases/$(database)/documents/meetings/$(roomCode)/messages/$(request.resource.data.messageId))
+          && isExactMessageReactionId(reactionId, request.resource.data.messageId, request.resource.data.emoji);
+        allow update: if false;
+        allow delete: if meetingExistsAndNotDeleted(roomCode)
+          && (resource.data.userId == request.auth.uid || isMeetingHost(roomCode));
+      }
+
+      match /reactions/{reactionId} {
+        allow get: if isMeetingMember(roomCode);
+        allow list: if isMeetingMember(roomCode) && request.query.limit <= 50;
+        allow create: if isOpenMeetingMember(roomCode)
+          && isValidFloatingReaction(request.resource.data);
+        allow update: if false;
+        allow delete: if meetingExistsAndNotDeleted(roomCode)
+          && (resource.data.senderId == request.auth.uid || isMeetingHost(roomCode));
+      }
+
+      match /signals/{signalId} {
+        allow get: if isMeetingMember(roomCode)
+          && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+        allow list: if isMeetingMember(roomCode)
+          && request.query.limit <= 50
+          && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+        allow create: if isOpenMeetingMember(roomCode)
+          && isValidSignal(request.resource.data)
+          && (request.resource.data.toUid in get(meetingPath(roomCode)).data.memberIds);
+        allow update: if false;
+        allow delete: if isMeetingMember(roomCode)
+          && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid || isMeetingHost(roomCode));
+      }
+    }
+  }
+}

@@ -6,27 +6,44 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { BrandLogo } from "@/components/brand-logo";
+import { GoogleSignInButton, OpenInBrowserLink } from "@/components/google-button";
 import { useToast } from "@/hooks/use-toast";
 import { motion } from "framer-motion";
-import { ArrowRight, Sparkles } from "lucide-react";
+import { ArrowRight, Sparkles, AlertCircle } from "lucide-react";
 
 export default function Register() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [, setLocation] = useLocation();
-  const { setToken, enterDemo, hasBackend } = useAuth();
+  const {
+    setToken,
+    enterDemo,
+    hasBackend,
+    signInWithGoogle,
+    signingInGoogle,
+    authError,
+    needsExternalBrowser,
+    externalUrl,
+  } = useAuth();
   const { toast } = useToast();
   const register = useRegister();
+
+  const handleGoogleSignIn = async () => {
+    const signedIn = await signInWithGoogle();
+    if (signedIn) {
+      toast({
+        title: `Welcome, ${signedIn.name.split(" ")[0]}!`,
+        description: "Your IntelMeet workspace is ready.",
+      });
+      setLocation("/dashboard");
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!hasBackend) {
       enterDemo(name, email);
-      toast({
-        title: "Account ready",
-        description: "Your local IntelMeet workspace is set up.",
-      });
       setLocation("/dashboard");
       return;
     }
@@ -72,65 +89,98 @@ export default function Register() {
               Create your account
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Get started with IntelMeet in seconds
+              Get started instantly with your Google account
             </p>
           </div>
         </div>
 
         <div className="surface-panel border border-white/10 p-6 sm:p-8 rounded-2xl space-y-5">
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="name" className="text-slate-300">
-                Full Name
-              </Label>
-              <Input
-                id="name"
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Aryan Raj"
-                required
-                className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="email" className="text-slate-300">
-                Email
-              </Label>
-              <Input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@company.com"
-                required
-                className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="password" className="text-slate-300">
-                Password
-              </Label>
-              <Input
-                id="password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="At least 6 characters"
-                required
-                minLength={6}
-                className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
-              />
-            </div>
-            <Button
-              type="submit"
-              className="w-full h-11 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold cursor-pointer"
-              disabled={register.isPending}
+          <GoogleSignInButton
+            onClick={handleGoogleSignIn}
+            loading={signingInGoogle}
+            size="lg"
+            className="w-full h-12 text-sm"
+            label="Sign up with Google"
+          />
+
+          {authError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5 text-xs text-amber-200 space-y-2.5"
             >
-              {register.isPending ? "Creating account..." : "Create account"}
-              {!register.isPending && <ArrowRight className="w-4 h-4 ml-1.5" />}
-            </Button>
-          </form>
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                <span>{authError}</span>
+              </div>
+              {needsExternalBrowser && <OpenInBrowserLink url={externalUrl} className="w-full" />}
+            </div>
+          )}
+
+          {hasBackend && (
+            <>
+              <div className="relative">
+                <div className="absolute inset-0 flex items-center">
+                  <span className="w-full border-t border-white/[0.08]" />
+                </div>
+                <div className="relative flex justify-center text-xs uppercase">
+                  <span className="bg-[#111720] px-3 text-slate-500">or with email</span>
+                </div>
+              </div>
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="name" className="text-slate-300">
+                    Full Name
+                  </Label>
+                  <Input
+                    id="name"
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Aryan Raj"
+                    required
+                    className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="email" className="text-slate-300">
+                    Email
+                  </Label>
+                  <Input
+                    id="email"
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@company.com"
+                    required
+                    className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="password" className="text-slate-300">
+                    Password
+                  </Label>
+                  <Input
+                    id="password"
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    required
+                    minLength={6}
+                    className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  className="w-full h-11 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold cursor-pointer"
+                  disabled={register.isPending}
+                >
+                  {register.isPending ? "Creating account..." : "Create account"}
+                  {!register.isPending && <ArrowRight className="w-4 h-4 ml-1.5" />}
+                </Button>
+              </form>
+            </>
+          )}
 
           <Button
             type="button"

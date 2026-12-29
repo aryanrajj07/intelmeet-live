@@ -10,9 +10,9 @@ import { avatarColorFor } from "@/lib/demo-store";
 import { useToast } from "@/hooks/use-toast";
 
 export default function Profile() {
-  const { user: authUser, isDemo, hasBackend, updateProfileName } = useAuth();
+  const { user: authUser, isFirebaseAuth, isDemo, hasBackend, updateProfileName } = useAuth();
   const { toast } = useToast();
-  const useApi = hasBackend && !isDemo;
+  const useApi = !isFirebaseAuth && hasBackend && !isDemo;
 
   const { data: apiUser, isLoading } = useGetMe({
     query: { queryKey: getGetMeQueryKey(), enabled: useApi },
@@ -54,7 +54,7 @@ export default function Profile() {
       <div className="surface-panel p-6 sm:p-8 border border-white/[0.08] rounded-2xl space-y-6">
         <div className="flex flex-col sm:flex-row items-start sm:items-center gap-5">
           <div
-            className={`w-20 h-20 rounded-2xl flex items-center justify-center text-3xl font-display font-bold shrink-0 shadow-lg ${avatarColorFor(
+            className={`w-20 h-20 rounded-2xl flex items-center justify-center text-3xl font-display font-bold shrink-0 shadow-lg overflow-hidden ${avatarColorFor(
               user.name
             )}`}
           >
@@ -62,7 +62,8 @@ export default function Profile() {
               <img
                 src={user.avatarUrl}
                 alt={user.name}
-                className="w-full h-full rounded-2xl object-cover"
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
               />
             ) : (
               user.name.charAt(0).toUpperCase()
@@ -75,11 +76,15 @@ export default function Profile() {
               <Mail className="w-4 h-4 text-teal-400" />
               {user.email}
             </p>
-            {isDemo && (
+            {isFirebaseAuth ? (
+              <span className="inline-flex items-center mt-1 px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-medium">
+                Connected with Google
+              </span>
+            ) : isDemo ? (
               <span className="inline-flex items-center mt-1 px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[11px] font-medium">
                 Local Browser Profile
               </span>
-            )}
+            ) : null}
           </div>
         </div>
 

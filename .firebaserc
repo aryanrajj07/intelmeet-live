@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "stable-winter-m3zd3",
+    "production": "stable-winter-m3zd3"
+  }
+}

@@ -25,10 +25,11 @@ import { AppLayout } from "@/components/layout";
 const queryClient = new QueryClient();
 
 function WorkspaceRoute({ component: Component }: { component: React.ComponentType }) {
-  const { isAuthenticated, enterDemo, hasBackend } = useAuth();
+  const { isAuthenticated, authLoading, enterDemo, hasBackend } = useAuth();
   const [, setLocation] = useLocation();
 
   useEffect(() => {
+    if (authLoading) return;
     if (!isAuthenticated) {
       if (!hasBackend) {
         enterDemo("Guest Host");
@@ -36,9 +37,15 @@ function WorkspaceRoute({ component: Component }: { component: React.ComponentTy
         setLocation("/login");
       }
     }
-  }, [isAuthenticated, hasBackend, enterDemo, setLocation]);
+  }, [authLoading, isAuthenticated, hasBackend, enterDemo, setLocation]);
 
-  if (!isAuthenticated) return null;
+  if (authLoading || !isAuthenticated) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-teal-500/30 border-t-teal-400 animate-spin" />
+      </div>
+    );
+  }
 
   return (
     <AppLayout>

@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { useLocation } from "wouter";
 import {
   useListMeetings,
@@ -8,6 +8,7 @@ import {
 } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { GoogleSignInButton } from "@/components/google-button";
 import {
   Video,
   Calendar,
@@ -33,15 +34,29 @@ import {
   normalizeRoomCode,
   type LocalMeeting,
 } from "@/lib/demo-store";
+import {
+  createCloudMeeting,
+  deleteCloudMeeting,
+  subscribeUserMeetings,
+  type CloudMeeting,
+} from "@/lib/firestore-meetings";
 import { useToast } from "@/hooks/use-toast";
 
 type FilterTab = "all" | "active" | "scheduled" | "ended";
 
 export default function Dashboard() {
   const [, setLocation] = useLocation();
-  const { user: authUser, isDemo, hasBackend, enterDemo } = useAuth();
+  const {
+    user: authUser,
+    isFirebaseAuth,
+    isDemo,
+    hasBackend,
+    enterDemo,
+    signInWithGoogle,
+    signingInGoogle,
+  } = useAuth();
   const { toast } = useToast();
-  const useApi = hasBackend && !isDemo;
+  const useApi = !isFirebaseAuth && hasBackend && !isDemo;
 
   const { data: apiUser } = useGetMe({
     query: { queryKey: getGetMeQueryKey(), enabled: useApi },
@@ -50,17 +65,65 @@ export default function Dashboard() {
     query: { queryKey: getListMeetingsQueryKey(), enabled: useApi },
   });
 
+  const [cloudMeetings, setCloudMeetings] = useState<CloudMeeting[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(isFirebaseAuth);
   const [localMeetings, setLocalMeetings] = useState<LocalMeeting[]>(() => {
-    if (authUser) return ensureSeedMeetings(authUser);
+    if (authUser && !isFirebaseAuth) return ensureSeedMeetings(authUser);
     return getLocalMeetings();
   });
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FilterTab>("all");
   const [joinCode, setJoinCode] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+
+  // Realtime Cloud Firestore meetings subscription when signed in with Google
+  useEffect(() => {
+    if (!isFirebaseAuth || !authUser) {
+      setCloudLoading(false);
+      return;
+    }
+    setCloudLoading(true);
+    const unsub = subscribeUserMeetings(
+      authUser.id,
+      (rows) => {
+        setCloudMeetings(rows);
+        setCloudLoading(false);
+      },
+      () => {
+        setCloudLoading(false);
+      }
+    );
+    return () => unsub();
+  }, [isFirebaseAuth, authUser]);
 
   const user = useApi ? apiUser : authUser;
+
   const meetings: LocalMeeting[] = useMemo(() => {
+    if (isFirebaseAuth) {
+      return cloudMeetings
+        .filter((m) => m.status !== "deleted")
+        .map((m) => ({
+          id: m.id,
+          title: m.title,
+          hostId: m.hostId,
+          hostName: m.hostName,
+          roomCode: m.roomCode,
+          status: m.status as "active" | "scheduled" | "ended",
+          scheduledAt: m.scheduledAt,
+          startedAt: m.status === "active" ? m.createdAt : null,
+          endedAt: null,
+          duration: null,
+          notes: m.notes,
+          participants: m.memberIds.map((uid) => ({
+            userId: uid,
+            name: uid === m.hostId ? m.hostName : "Member",
+            joinedAt: m.createdAt,
+          })),
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        }));
+    }
     if (useApi) {
       return (apiMeetings || []).map((m) => ({
         ...m,
@@ -70,7 +133,7 @@ export default function Dashboard() {
       }));
     }
     return localMeetings;
-  }, [useApi, apiMeetings, localMeetings]);
+  }, [isFirebaseAuth, cloudMeetings, useApi, apiMeetings, localMeetings]);
 
   const stats = useMemo(() => {
     const totalMeetings = meetings.length;
@@ -94,7 +157,20 @@ export default function Dashboard() {
     });
   }, [meetings, filter, search]);
 
-  const handleInstantMeeting = () => {
+  const handleInstantMeeting = async () => {
+    if (isFirebaseAuth && authUser) {
+      setCreating(true);
+      try {
+        const created = await createCloudMeeting(
+          { uid: authUser.id, displayName: authUser.name, photoURL: authUser.avatarUrl || "" },
+          "Instant Video Meeting"
+        );
+        setLocation(`/room/${created.roomCode}`);
+      } finally {
+        setCreating(false);
+      }
+      return;
+    }
     const activeUser = user || enterDemo("Guest Host");
     const created = createLocalMeeting({
       title: "Instant Video Meeting",
@@ -115,11 +191,17 @@ export default function Dashboard() {
     const url = getAppUrl(`/room/${meeting.roomCode}`);
     navigator.clipboard?.writeText(url).catch(() => {});
     setCopiedId(meeting.id);
-    toast({ title: "Invite link copied", description: url });
+    toast({ title: "Invite link copied — share it with anyone!", description: url });
     setTimeout(() => setCopiedId(null), 1800);
   };
 
-  const handleDelete = (meeting: LocalMeeting) => {
+  const handleDelete = async (meeting: LocalMeeting) => {
+    if (isFirebaseAuth) {
+      if (meeting.hostId !== authUser?.id) return;
+      await deleteCloudMeeting(meeting.roomCode);
+      toast({ title: "Meeting deleted", description: `"${meeting.title}" was removed.` });
+      return;
+    }
     if (useApi) return;
     deleteLocalMeeting(meeting.id);
     setLocalMeetings(getLocalMeetings());
@@ -134,6 +216,7 @@ export default function Dashboard() {
   ];
 
   const firstName = (user?.name || "Host").split(" ")[0];
+  const isLoading = isFirebaseAuth ? cloudLoading : useApi ? apiLoading : false;
 
   return (
     <div className="space-y-8">
@@ -144,7 +227,9 @@ export default function Dashboard() {
             Welcome back, {firstName}
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Launch a video call in one click or join an active room below.
+            {isFirebaseAuth
+              ? "Your meetings sync live across all devices with your Google account."
+              : "Start a meeting now, or sign in with Google to sync rooms across devices."}
           </p>
         </div>
 
@@ -158,14 +243,35 @@ export default function Dashboard() {
             Schedule
           </Button>
           <Button
-            onClick={handleInstantMeeting}
+            disabled={creating}
+            onClick={() => void handleInstantMeeting()}
             className="h-10 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold px-4 shadow-lg shadow-teal-950/40 cursor-pointer"
           >
             <Plus className="w-4 h-4 mr-1.5" />
-            New Meeting
+            {creating ? "Starting..." : "New Meeting"}
           </Button>
         </div>
       </div>
+
+      {/* Prompt upgrade banner when in local guest mode */}
+      {!isFirebaseAuth && isDemo && (
+        <div className="rounded-2xl border border-teal-500/25 bg-teal-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <p className="text-sm font-semibold text-teal-100">
+              Sign in with Google for real cross-device meetings
+            </p>
+            <p className="text-xs text-teal-200/80">
+              Invite friends on any phone or laptop to join the same video call, chat, and share live emojis.
+            </p>
+          </div>
+          <GoogleSignInButton
+            onClick={() => void signInWithGoogle()}
+            loading={signingInGoogle}
+            size="sm"
+            className="h-9 px-4 shrink-0"
+          />
+        </div>
+      )}
 
       {/* Quick Join Strip */}
       <div className="surface-panel rounded-2xl border border-white/[0.08] p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -178,7 +284,7 @@ export default function Dashboard() {
               Join a room by code
             </h2>
             <p className="text-xs text-slate-400">
-              Paste a room code to jump straight into video, live chat, and emoji reactions.
+              Paste any meeting code to jump straight into video, live chat, and emoji reactions.
             </p>
           </div>
         </div>
@@ -201,30 +307,10 @@ export default function Dashboard() {
 
       {/* Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          label="Total Meetings"
-          value={stats.totalMeetings}
-          icon={Video}
-          tone="teal"
-        />
-        <StatCard
-          label="Live Now"
-          value={stats.activeCount}
-          icon={Radio}
-          tone="emerald"
-        />
-        <StatCard
-          label="Upcoming"
-          value={stats.upcomingCount}
-          icon={Calendar}
-          tone="amber"
-        />
-        <StatCard
-          label="Minutes Talked"
-          value={Math.floor(stats.totalDuration / 60)}
-          icon={Clock}
-          tone="sky"
-        />
+        <StatCard label="Total Meetings" value={stats.totalMeetings} icon={Video} tone="teal" />
+        <StatCard label="Live Now" value={stats.activeCount} icon={Radio} tone="emerald" />
+        <StatCard label="Upcoming" value={stats.upcomingCount} icon={Calendar} tone="amber" />
+        <StatCard label="Hosted by You" value={stats.hostedCount} icon={Clock} tone="sky" />
       </div>
 
       {/* Meetings List Header + Filters */}
@@ -262,7 +348,7 @@ export default function Dashboard() {
         </div>
 
         {/* Cards */}
-        {useApi && apiLoading ? (
+        {isLoading ? (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {[1, 2, 3, 4].map((i) => (
               <div
@@ -273,15 +359,17 @@ export default function Dashboard() {
           </div>
         ) : filteredMeetings.length === 0 ? (
           <div className="surface-panel rounded-2xl border border-dashed border-white/15 p-12 text-center space-y-3">
-            <div className="w-12 h-12 rounded-2xl bg-white/[0.05] mx-auto flex items-center justify-center text-slate-400">
+            <div className="w-12 h-12 rounded-2xl bg-teal-500/12 mx-auto flex items-center justify-center text-teal-400">
               <Video className="w-6 h-6" />
             </div>
-            <h3 className="text-lg font-semibold text-slate-200">No meetings match your filter</h3>
+            <h3 className="text-lg font-semibold text-slate-200">
+              {meetings.length === 0 ? "Create your first live meeting" : "No meetings match your filter"}
+            </h3>
             <p className="text-sm text-slate-400 max-w-sm mx-auto">
-              Start an instant room right now or schedule a meeting for later.
+              Start an instant room in one click and share the link with anyone to join.
             </p>
             <Button
-              onClick={handleInstantMeeting}
+              onClick={() => void handleInstantMeeting()}
               className="mt-2 bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold rounded-xl cursor-pointer"
             >
               <Plus className="w-4 h-4 mr-1.5" />
@@ -293,6 +381,7 @@ export default function Dashboard() {
             {filteredMeetings.map((meeting) => {
               const isLive = meeting.status === "active";
               const isEnded = meeting.status === "ended";
+              const canDelete = isFirebaseAuth ? meeting.hostId === authUser?.id : !useApi;
               return (
                 <div
                   key={meeting.id}
@@ -320,10 +409,10 @@ export default function Dashboard() {
                         </span>
                       </div>
 
-                      {!useApi && (
+                      {canDelete && (
                         <button
                           type="button"
-                          onClick={() => handleDelete(meeting)}
+                          onClick={() => void handleDelete(meeting)}
                           title="Delete meeting"
                           className="text-slate-600 hover:text-red-400 transition-colors cursor-pointer"
                         >
@@ -352,7 +441,7 @@ export default function Dashboard() {
                       </span>
                       <span className="inline-flex items-center gap-1.5">
                         <Users className="w-3.5 h-3.5 text-slate-500" />
-                        {meeting.participants.length || 1} participant
+                        {meeting.participants.length || 1} member
                         {meeting.participants.length === 1 ? "" : "s"}
                       </span>
                     </div>

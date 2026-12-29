@@ -8,24 +8,55 @@ import { Video, Calendar, Clock, ArrowLeft, Sparkles } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { createLocalMeeting } from "@/lib/demo-store";
+import { createCloudMeeting } from "@/lib/firestore-meetings";
 
 export default function NewMeeting() {
   const [title, setTitle] = useState("");
   const [scheduledAt, setScheduledAt] = useState("");
   const [scheduledTime, setScheduledTime] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [, setLocation] = useLocation();
   const { toast } = useToast();
-  const { user, isDemo, hasBackend, enterDemo } = useAuth();
+  const { user, isFirebaseAuth, isDemo, hasBackend, enterDemo } = useAuth();
   const createMeeting = useCreateMeeting();
-  const useApi = hasBackend && !isDemo;
+  const useApi = !isFirebaseAuth && hasBackend && !isDemo;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     let combinedDateTime: string | undefined;
     if (scheduledAt && scheduledTime) {
       combinedDateTime = new Date(`${scheduledAt}T${scheduledTime}`).toISOString();
     } else if (scheduledAt) {
       combinedDateTime = new Date(`${scheduledAt}T10:00`).toISOString();
+    }
+
+    if (isFirebaseAuth && user) {
+      setSubmitting(true);
+      try {
+        const meeting = await createCloudMeeting(
+          { uid: user.id, displayName: user.name, photoURL: user.avatarUrl || "" },
+          title,
+          combinedDateTime || null
+        );
+        if (combinedDateTime) {
+          toast({
+            title: "Meeting scheduled!",
+            description: `Share code ${meeting.roomCode} with attendees.`,
+          });
+          setLocation(`/meetings/${meeting.roomCode}`);
+        } else {
+          setLocation(`/room/${meeting.roomCode}`);
+        }
+      } catch {
+        toast({
+          title: "Could not create meeting",
+          description: "Please try again.",
+          variant: "destructive",
+        });
+      } finally {
+        setSubmitting(false);
+      }
+      return;
     }
 
     if (!useApi) {
@@ -91,7 +122,7 @@ export default function NewMeeting() {
       </div>
 
       <div className="surface-panel p-6 sm:p-8 border border-white/[0.08] rounded-2xl">
-        <form onSubmit={handleSubmit} className="space-y-6">
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-6">
           <div className="space-y-2">
             <Label htmlFor="title" className="text-sm font-semibold text-slate-200">
               Meeting Title
@@ -168,11 +199,11 @@ export default function NewMeeting() {
             </Button>
             <Button
               type="submit"
-              disabled={createMeeting.isPending}
+              disabled={submitting || createMeeting.isPending}
               className="h-11 px-6 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold cursor-pointer"
             >
               <Video className="w-4 h-4 mr-2" />
-              {scheduledAt ? "Schedule Meeting" : "Start Meeting Now"}
+              {submitting ? "Creating..." : scheduledAt ? "Schedule Meeting" : "Start Meeting Now"}
             </Button>
           </div>
         </form>

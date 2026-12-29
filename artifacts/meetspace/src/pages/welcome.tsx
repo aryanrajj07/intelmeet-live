@@ -18,9 +18,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { BrandLogo } from "@/components/brand-logo";
+import { GoogleSignInButton, OpenInBrowserLink } from "@/components/google-button";
 import { useAuth } from "@/hooks/use-auth";
 import { QUICK_REACTIONS } from "@/lib/emoji-data";
 import { createLocalMeeting, normalizeRoomCode } from "@/lib/demo-store";
+import { createCloudMeeting } from "@/lib/firestore-meetings";
 
 interface FloatingBurst {
   id: number;
@@ -37,8 +39,19 @@ const PREVIEW_MESSAGES = [
 
 export default function Welcome() {
   const [, setLocation] = useLocation();
-  const { enterDemo, isAuthenticated, user } = useAuth();
+  const {
+    enterDemo,
+    isAuthenticated,
+    isFirebaseAuth,
+    user,
+    signInWithGoogle,
+    signingInGoogle,
+    authError,
+    needsExternalBrowser,
+    externalUrl,
+  } = useAuth();
   const [joinCode, setJoinCode] = useState("");
+  const [creatingMeeting, setCreatingMeeting] = useState(false);
   const [previewMuted, setPreviewMuted] = useState(false);
   const [previewHand, setPreviewHand] = useState(false);
   const [bursts, setBursts] = useState<FloatingBurst[]>([]);
@@ -55,7 +68,44 @@ export default function Welcome() {
     }, 3100);
   };
 
-  const handleInstantMeeting = () => {
+  const handleGoogleLogin = async () => {
+    const signedIn = await signInWithGoogle();
+    if (signedIn) setLocation("/dashboard");
+  };
+
+  const handleInstantMeeting = async () => {
+    if (isFirebaseAuth && user) {
+      setCreatingMeeting(true);
+      try {
+        const meeting = await createCloudMeeting(
+          { uid: user.id, displayName: user.name, photoURL: user.avatarUrl || "" },
+          "Instant Video Meeting"
+        );
+        setLocation(`/room/${meeting.roomCode}`);
+      } finally {
+        setCreatingMeeting(false);
+      }
+      return;
+    }
+    // Deferred Google sign-in: try Google popup for real cross-device rooms, fall back smoothly to lobby if closed/blocked
+    const signedIn = await signInWithGoogle();
+    if (signedIn) {
+      setCreatingMeeting(true);
+      try {
+        const meeting = await createCloudMeeting(
+          { uid: signedIn.id, displayName: signedIn.name, photoURL: signedIn.avatarUrl || "" },
+          "Instant Video Meeting"
+        );
+        setLocation(`/room/${meeting.roomCode}`);
+      } finally {
+        setCreatingMeeting(false);
+      }
+      return;
+    }
+    // Stay on page showing Open in Browser link if popup blocked/unauthorized, user can also click guest room
+  };
+
+  const handleGuestQuickRoom = () => {
     const activeUser = user || enterDemo("Guest Host");
     const meeting = createLocalMeeting({ title: "Instant Video Meeting", host: activeUser });
     setLocation(`/room/${meeting.roomCode}`);
@@ -65,9 +115,6 @@ export default function Welcome() {
     e.preventDefault();
     const cleaned = normalizeRoomCode(joinCode);
     if (!cleaned) return;
-    if (!isAuthenticated) {
-      enterDemo("Guest Participant");
-    }
     setLocation(`/room/${cleaned}`);
   };
 
@@ -120,27 +167,28 @@ export default function Welcome() {
           </nav>
 
           <div className="flex items-center gap-2.5">
-            {isAuthenticated ? (
+            {isFirebaseAuth ? (
               <Button
                 onClick={() => setLocation("/dashboard")}
-                className="bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold rounded-full px-5 h-9 text-sm shadow-lg shadow-teal-500/15"
+                className="bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold rounded-full px-5 h-9 text-sm shadow-lg shadow-teal-500/15 cursor-pointer"
               >
                 Open Dashboard
               </Button>
             ) : (
               <>
-                <Link
-                  href="/login"
-                  className="text-sm font-medium text-slate-300 hover:text-white px-3 py-1.5 transition-colors"
-                >
-                  Sign in
-                </Link>
+                <GoogleSignInButton
+                  onClick={handleGoogleLogin}
+                  loading={signingInGoogle}
+                  size="sm"
+                  label="Sign in with Google"
+                  className="rounded-full px-4 h-9 text-xs sm:text-sm"
+                />
                 <Button
-                  onClick={handleInstantMeeting}
-                  className="bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold rounded-full px-4 sm:px-5 h-9 text-sm shadow-lg shadow-teal-500/15"
+                  onClick={handleGuestQuickRoom}
+                  className="hidden sm:inline-flex bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold rounded-full px-4 h-9 text-sm shadow-lg shadow-teal-500/15 cursor-pointer"
                 >
                   <Video className="w-3.5 h-3.5 mr-1.5" />
-                  Start Free
+                  Try Demo
                 </Button>
               </>
             )}
@@ -165,7 +213,7 @@ export default function Welcome() {
                   <span className="text-teal-400">genuinely alive.</span>
                 </h1>
                 <p className="text-base sm:text-lg text-slate-400 leading-relaxed max-w-lg">
-                  Host crystal-clear calls, chat with text and rich emojis, float live reactions across the stage, share your screen, and save recordings — directly in your browser.
+                  Sign in with Google in one click to create or join live HD meetings, chat with text and emojis, float reactions across the stage, and share your screen.
                 </p>
               </div>
 
@@ -175,23 +223,54 @@ export default function Welcome() {
                   <Button
                     id="hero-start-meeting"
                     size="lg"
-                    onClick={handleInstantMeeting}
+                    disabled={creatingMeeting || signingInGoogle}
+                    onClick={() => void handleInstantMeeting()}
                     className="bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold h-12 px-6 rounded-xl shadow-xl shadow-teal-950/50 transition-all hover:-translate-y-0.5 cursor-pointer"
                   >
                     <Video className="w-4 h-4 mr-2" />
-                    Start Instant Meeting
+                    {creatingMeeting ? "Creating room..." : "New Instant Meeting"}
                   </Button>
-                  <Button
-                    id="hero-open-dashboard"
-                    size="lg"
-                    variant="outline"
-                    onClick={handleOpenDashboard}
-                    className="h-12 px-5 rounded-xl border-white/12 bg-white/[0.03] hover:bg-white/[0.07] text-slate-100 cursor-pointer"
-                  >
-                    Explore Workspace
-                    <ArrowRight className="w-4 h-4 ml-1.5" />
-                  </Button>
+                  {!isFirebaseAuth ? (
+                    <GoogleSignInButton
+                      onClick={handleGoogleLogin}
+                      loading={signingInGoogle}
+                      variant="outline"
+                      size="lg"
+                      label="Continue with Google"
+                      className="h-12 px-5"
+                    />
+                  ) : (
+                    <Button
+                      id="hero-open-dashboard"
+                      size="lg"
+                      variant="outline"
+                      onClick={handleOpenDashboard}
+                      className="h-12 px-5 rounded-xl border-white/12 bg-white/[0.03] hover:bg-white/[0.07] text-slate-100 cursor-pointer"
+                    >
+                      Open Workspace
+                      <ArrowRight className="w-4 h-4 ml-1.5" />
+                    </Button>
+                  )}
                 </div>
+
+                {authError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3 text-xs text-amber-200 space-y-2 max-w-md"
+                  >
+                    <p>{authError}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {needsExternalBrowser && <OpenInBrowserLink url={externalUrl} />}
+                      <button
+                        type="button"
+                        onClick={handleGuestQuickRoom}
+                        className="text-teal-300 hover:text-teal-200 font-semibold underline underline-offset-2 cursor-pointer"
+                      >
+                        Or start guest preview room →
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <form
                   onSubmit={handleJoinSubmit}
@@ -208,11 +287,23 @@ export default function Welcome() {
                     type="submit"
                     variant="secondary"
                     disabled={!joinCode.trim()}
-                    className="h-11 px-5 rounded-xl font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 disabled:opacity-40 cursor-pointer"
+                    className="h-11 px-5 rounded-xl font-medium bg-slate-800 hover:bg-teal-500 hover:text-slate-950 text-slate-100 disabled:opacity-40 cursor-pointer transition-colors"
                   >
                     Join
                   </Button>
                 </form>
+
+                {!isFirebaseAuth && !authError && (
+                  <button
+                    type="button"
+                    id="hero-open-dashboard"
+                    onClick={handleOpenDashboard}
+                    className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-teal-300 transition-colors cursor-pointer"
+                  >
+                    Or explore workspace in local guest mode
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
               </div>
 
               {/* Subtle trust strip */}

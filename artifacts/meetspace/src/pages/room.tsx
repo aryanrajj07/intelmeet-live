@@ -1,7 +1,5 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { useRoute, useLocation } from "wouter";
-import { useGetMe, getGetMeQueryKey } from "@workspace/api-client-react";
-import { io, Socket } from "socket.io-client";
 import {
   Mic,
   MicOff,
@@ -25,12 +23,14 @@ import {
   Copy,
   Sparkles,
   UserPlus,
+  AlertCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { BrandLogo } from "@/components/brand-logo";
 import { EmojiPickerPanel } from "@/components/emoji-picker";
+import { GoogleSignInButton, OpenInBrowserLink } from "@/components/google-button";
 import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
 import {
@@ -47,12 +47,27 @@ import {
   saveLocalRecording,
   saveRoomNotes,
 } from "@/lib/demo-store";
+import {
+  deleteWebRTCSignal,
+  joinOrCreateCloudMeeting,
+  removeParticipant,
+  sendCloudFloatingReaction,
+  sendCloudMessage,
+  sendWebRTCSignal,
+  subscribeFloatingReactions,
+  subscribeIncomingSignals,
+  subscribeMessageReactions,
+  subscribeMessages,
+  subscribeParticipants,
+  toggleCloudMessageReaction,
+  updateCloudNotes,
+  upsertParticipant,
+  type CloudMessageReaction,
+} from "@/lib/firestore-meetings";
 
-interface PeerState {
+interface PeerConn {
   pc: RTCPeerConnection;
-  cameraStream: MediaStream | null;
-  screenStream: MediaStream | null;
-  screenPc?: RTCPeerConnection;
+  pendingCandidates: RTCIceCandidateInit[];
 }
 
 interface ChatMsg {
@@ -61,7 +76,7 @@ interface ChatMsg {
   sender: string;
   text: string;
   time: string;
-  reactions?: Record<string, string[]>; // emoji -> array of userIds
+  reactions?: Record<string, string[]>;
 }
 
 interface Participant {
@@ -91,7 +106,12 @@ interface HandNotification {
 
 type SideTab = "chat" | "people" | "notes";
 
-const STUN = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+const STUN: RTCConfiguration = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ],
+};
 
 function RemoteVideo({
   stream,
@@ -167,30 +187,36 @@ export default function Room() {
   const [, params] = useRoute("/room/:roomCode");
   const roomCode = (params?.roomCode || "INTEL-ROOM").toUpperCase();
   const [, setLocation] = useLocation();
-  const { user: authUser, isDemo, hasBackend, enterDemo, updateProfileName } = useAuth();
+  const {
+    user: authUser,
+    isFirebaseAuth,
+    enterDemo,
+    updateProfileName,
+    signInWithGoogle,
+    signingInGoogle,
+    authError,
+    needsExternalBrowser,
+    externalUrl,
+  } = useAuth();
   const { toast } = useToast();
-  const useApi = hasBackend && !isDemo;
 
-  const { data: apiUser } = useGetMe({
-    query: { queryKey: getGetMeQueryKey(), enabled: useApi },
-  });
-
-  const activeUser = useApi ? apiUser : authUser;
-  const meetingMeta = findLocalMeeting(roomCode);
-  const meetingTitle = meetingMeta?.title || "IntelMeet Video Room";
+  const localMeta = findLocalMeeting(roomCode);
+  const [meetingTitle, setMeetingTitle] = useState(localMeta?.title || "IntelMeet Video Room");
 
   // Pre-join lobby state
   const [hasJoined, setHasJoined] = useState(false);
-  const [displayName, setDisplayName] = useState(activeUser?.name || "Guest Host");
+  const [cloudRoomActive, setCloudRoomActive] = useState(false);
+  const [joining, setJoining] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState(authUser?.name || "Guest Host");
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [previewSampleGuests, setPreviewSampleGuests] = useState(false);
 
-  // Sync display name when user loads
   useEffect(() => {
-    if (activeUser?.name && displayName === "Guest Host") {
-      setDisplayName(activeUser.name);
+    if (authUser?.name) {
+      setDisplayName(authUser.name);
     }
-  }, [activeUser?.name, displayName]);
+  }, [authUser?.name]);
 
   // Media state
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -209,15 +235,17 @@ export default function Room() {
   // Side panel, chat, emojis, notes
   const [sideTab, setSideTab] = useState<SideTab | null>("chat");
   const [unreadCount, setUnreadCount] = useState(0);
-  const [messages, setMessages] = useState<ChatMsg[]>(() => [
+  const [localMessages, setLocalMessages] = useState<ChatMsg[]>(() => [
     {
       id: "sys_welcome",
       senderId: "system",
       sender: "IntelMeet",
-      text: `Welcome to ${roomCode}! Share this link to invite others, or open the same link in another tab to test live chat & emojis. 🎉`,
+      text: `Welcome to ${roomCode}! Copy the invite link to bring anyone into this call with live chat & emojis. 🎉`,
       time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     },
   ]);
+  const [cloudMessages, setCloudMessages] = useState<ChatMsg[]>([]);
+  const [cloudMsgReactions, setCloudMsgReactions] = useState<CloudMessageReaction[]>([]);
   const [chatMessage, setChatMessage] = useState("");
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showReactionBar, setShowReactionBar] = useState(false);
@@ -231,24 +259,27 @@ export default function Room() {
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const lobbyVideoRef = useRef<HTMLVideoElement>(null);
   const localScreenRef = useRef<HTMLVideoElement>(null);
-  const socketRef = useRef<Socket | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
-  const peersRef = useRef<Record<string, PeerState>>({});
   const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const peersRef = useRef<Record<string, PeerConn>>({});
+  const screenPeersRef = useRef<Record<string, PeerConn>>({});
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const reactionIdRef = useRef(0);
   const notifCounterRef = useRef(0);
+  const prevHandsRef = useRef<Record<string, boolean>>({});
+  const notesTimerRef = useRef<number | null>(null);
   const myIdRef = useRef<string>(
-    activeUser?.id || `guest_${Math.random().toString(36).slice(2, 9)}`
+    authUser?.id || `guest_${Math.random().toString(36).slice(2, 9)}`
   );
 
   useEffect(() => {
-    if (activeUser?.id) myIdRef.current = activeUser.id;
-  }, [activeUser?.id]);
+    if (authUser?.id) myIdRef.current = authUser.id;
+  }, [authUser?.id]);
 
-  // Attach local camera stream to whichever video element is mounted
+  // Attach local camera stream
   useEffect(() => {
     localStreamRef.current = localStream;
     if (localVideoRef.current && localStream) {
@@ -259,11 +290,15 @@ export default function Room() {
     }
   }, [localStream, hasJoined, isScreenSharing]);
 
+  useEffect(() => {
+    screenStreamRef.current = screenStream;
+  }, [screenStream]);
+
   // Request camera/mic gracefully on mount
   useEffect(() => {
     let active = true;
     if (!navigator.mediaDevices?.getUserMedia) {
-      setMediaError("Camera & mic unavailable in this browser — joined in avatar & chat mode.");
+      setMediaError("Camera & mic unavailable — joined in avatar & chat mode.");
       setIsVideoOff(true);
       return;
     }
@@ -279,7 +314,6 @@ export default function Room() {
         setMediaError(null);
       })
       .catch(() => {
-        // Fallback: try audio-only
         navigator.mediaDevices
           .getUserMedia({ audio: true })
           .then((audioStream) => {
@@ -294,7 +328,7 @@ export default function Room() {
           .catch(() => {
             if (!active) return;
             setIsVideoOff(true);
-            setMediaError("Camera & mic permission not granted — you can still chat and react with emojis!");
+            setMediaError("Camera & mic not enabled — you can still chat and share emojis!");
           });
       });
 
@@ -310,12 +344,36 @@ export default function Room() {
     return () => clearInterval(timer);
   }, [hasJoined]);
 
-  // Scroll chat to newest message
+  // Merge cloud messages + cloud reactions cleanly
+  const messages: ChatMsg[] = useMemo(() => {
+    if (!cloudRoomActive) return localMessages;
+    const reactionMap = new Map<string, Record<string, string[]>>();
+    for (const r of cloudMsgReactions) {
+      if (!reactionMap.has(r.messageId)) reactionMap.set(r.messageId, {});
+      const byEmoji = reactionMap.get(r.messageId)!;
+      if (!byEmoji[r.emoji]) byEmoji[r.emoji] = [];
+      if (!byEmoji[r.emoji].includes(r.userId)) byEmoji[r.emoji].push(r.userId);
+    }
+    const sysMsg: ChatMsg = {
+      id: "sys_welcome",
+      senderId: "system",
+      sender: "IntelMeet",
+      text: `Live room ${roomCode} is connected. Share the invite link to bring anyone into this video call & chat! 🎉`,
+      time: "",
+    };
+    return [
+      sysMsg,
+      ...cloudMessages.map((m) => ({
+        ...m,
+        reactions: reactionMap.get(m.id) || {},
+      })),
+    ];
+  }, [cloudRoomActive, localMessages, cloudMessages, cloudMsgReactions, roomCode]);
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, sideTab]);
+  }, [messages.length, sideTab]);
 
-  // Clear unread when chat opens
   useEffect(() => {
     if (sideTab === "chat") setUnreadCount(0);
   }, [sideTab]);
@@ -338,125 +396,215 @@ export default function Room() {
     }, 3400);
   }, []);
 
-  const toggleMessageReaction = useCallback(
-    (msgId: string, emoji: string, actorId?: string, broadcast = true) => {
-      const uid = actorId || myIdRef.current;
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== msgId) return m;
-          const nextReactions = { ...(m.reactions || {}) };
-          const list = new Set(nextReactions[emoji] || []);
-          if (list.has(uid)) {
-            list.delete(uid);
-          } else {
-            list.add(uid);
-          }
-          if (list.size === 0) {
-            delete nextReactions[emoji];
-          } else {
-            nextReactions[emoji] = Array.from(list);
-          }
-          return { ...m, reactions: nextReactions };
-        })
-      );
+  // Create WebRTC PeerConnection using Firestore signaling
+  const ensurePeer = useCallback(
+    (peerUid: string, channel: "camera" | "screen"): PeerConn => {
+      const store = channel === "screen" ? screenPeersRef.current : peersRef.current;
+      if (store[peerUid]) return store[peerUid];
 
-      if (broadcast) {
-        channelRef.current?.postMessage({
-          type: "message-reaction",
-          msgId,
-          emoji,
-          userId: uid,
-        });
-        socketRef.current?.emit("message-reaction", {
-          roomCode,
-          msgId,
-          emoji,
-          userId: uid,
-        });
-      }
-    },
-    [roomCode]
-  );
-
-  // WebRTC Peer helpers
-  const createCameraPeer = useCallback(
-    (targetId: string, stream: MediaStream | null, initiator: boolean) => {
-      const socket = socketRef.current;
-      if (!socket) return;
       const pc = new RTCPeerConnection(STUN);
-      if (!peersRef.current[targetId]) {
-        peersRef.current[targetId] = { pc, cameraStream: null, screenStream: null };
-      } else {
-        peersRef.current[targetId].pc = pc;
-      }
+      const entry: PeerConn = { pc, pendingCandidates: [] };
+      store[peerUid] = entry;
 
+      const stream = channel === "screen" ? screenStreamRef.current : localStreamRef.current;
       if (stream) {
-        stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+        stream.getTracks().forEach((track) => pc.addTrack(track, stream));
       }
 
-      pc.ontrack = (e) => {
-        setRemoteStreams((prev) => ({ ...prev, [targetId]: e.streams[0] }));
-      };
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate) {
-          socket.emit("ice-candidate", { targetId, candidate: e.candidate, type: "camera" });
+      pc.ontrack = (ev) => {
+        const remote = ev.streams[0];
+        if (!remote) return;
+        if (channel === "screen") {
+          setRemoteScreenStreams((prev) => ({ ...prev, [peerUid]: remote }));
+        } else {
+          setRemoteStreams((prev) => ({ ...prev, [peerUid]: remote }));
         }
       };
 
-      if (initiator) {
-        pc.createOffer().then((offer) => {
-          pc.setLocalDescription(offer);
-          socket.emit("offer", { targetId, offer, type: "camera" });
-        });
-      }
-      return pc;
-    },
-    []
-  );
-
-  const createScreenPeer = useCallback(
-    (targetId: string, stream: MediaStream, initiator: boolean) => {
-      const socket = socketRef.current;
-      if (!socket) return;
-      const pc = new RTCPeerConnection(STUN);
-      if (!peersRef.current[targetId]) {
-        peersRef.current[targetId] = {
-          pc: new RTCPeerConnection(STUN),
-          cameraStream: null,
-          screenStream: null,
-          screenPc: pc,
-        };
-      } else {
-        peersRef.current[targetId].screenPc = pc;
-      }
-      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-      pc.ontrack = (e) => {
-        setRemoteScreenStreams((prev) => ({ ...prev, [targetId]: e.streams[0] }));
-      };
-      pc.onicecandidate = (e) => {
-        if (e.candidate) {
-          socket.emit("ice-candidate", { targetId, candidate: e.candidate, type: "screen" });
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && isFirebaseAuth) {
+          void sendWebRTCSignal(roomCode, {
+            fromUid: myIdRef.current,
+            toUid: peerUid,
+            type: "candidate",
+            channel,
+            payload: JSON.stringify(ev.candidate.toJSON()),
+          }).catch(() => {});
         }
       };
-      if (initiator) {
-        pc.createOffer().then((offer) => {
-          pc.setLocalDescription(offer);
-          socket.emit("offer", { targetId, offer, type: "screen" });
-        });
-      }
-      return pc;
+
+      return entry;
     },
-    []
+    [roomCode, isFirebaseAuth]
   );
 
-  // Realtime connections once joined (BroadcastChannel always + Socket.IO when backend enabled)
+  // Realtime Sync once joined: Cloud Firestore (Google Sign-In) OR BroadcastChannel (Local Guest)
   useEffect(() => {
     if (!hasJoined) return;
     const myId = myIdRef.current;
     const myName = displayName.trim() || "Guest";
 
-    // Cross-tab realtime sync via BroadcastChannel (works with zero backend, even on GitHub Pages!)
+    if (isFirebaseAuth && cloudRoomActive) {
+      const unsubs: Array<() => void> = [];
+      let prevMsgLen = 0;
+
+      // Presence
+      unsubs.push(
+        subscribeParticipants(roomCode, (list) => {
+          const next: Record<string, Participant> = {};
+          const others = list.filter((p) => p.uid !== myId);
+          for (const p of others) {
+            next[p.uid] = {
+              name: p.displayName,
+              avatarUrl: p.photoURL || undefined,
+              audioEnabled: p.audioEnabled,
+              videoEnabled: p.videoEnabled,
+              isHandRaised: p.isHandRaised,
+              isScreenSharing: p.isScreenSharing,
+            };
+            const wasRaised = prevHandsRef.current[p.uid];
+            if (wasRaised !== undefined && wasRaised !== p.isHandRaised) {
+              pushHandNotice(p.uid, p.displayName, p.isHandRaised);
+            }
+            prevHandsRef.current[p.uid] = p.isHandRaised;
+
+            // Deterministic offerer (higher UID initiates offer) to avoid glare
+            if (myId > p.uid && !peersRef.current[p.uid]) {
+              const peer = ensurePeer(p.uid, "camera");
+              peer.pc
+                .createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true })
+                .then(async (offer) => {
+                  await peer.pc.setLocalDescription(offer);
+                  await sendWebRTCSignal(roomCode, {
+                    fromUid: myId,
+                    toUid: p.uid,
+                    type: "offer",
+                    channel: "camera",
+                    payload: JSON.stringify(offer),
+                  });
+                })
+                .catch(() => {});
+            }
+          }
+
+          // Clean up departed peers
+          for (const existingUid of Object.keys(peersRef.current)) {
+            if (!next[existingUid]) {
+              peersRef.current[existingUid].pc.close();
+              delete peersRef.current[existingUid];
+              setRemoteStreams((prev) => {
+                const copy = { ...prev };
+                delete copy[existingUid];
+                return copy;
+              });
+            }
+          }
+          setParticipants((prev) => {
+            // preserve sample preview guests if user turned them on
+            const samples: Record<string, Participant> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (v.isSample) samples[k] = v;
+            }
+            return { ...samples, ...next };
+          });
+        })
+      );
+
+      // Chat messages
+      unsubs.push(
+        subscribeMessages(roomCode, (rows) => {
+          setCloudMessages(
+            rows.map((r) => ({
+              id: r.id,
+              senderId: r.senderId,
+              sender: r.senderName,
+              text: r.text,
+              time: r.time,
+            }))
+          );
+          if (rows.length > prevMsgLen && prevMsgLen > 0) {
+            const newest = rows[rows.length - 1];
+            if (newest.senderId !== myId) {
+              setSideTab((cur) => {
+                if (cur !== "chat") setUnreadCount((n) => n + 1);
+                return cur;
+              });
+            }
+          }
+          prevMsgLen = rows.length;
+        })
+      );
+
+      // Message emoji reactions
+      unsubs.push(
+        subscribeMessageReactions(roomCode, (rows) => {
+          setCloudMsgReactions(rows);
+        })
+      );
+
+      // Live floating emoji bursts
+      unsubs.push(
+        subscribeFloatingReactions(roomCode, (r) => {
+          if (r.senderId === myId) return;
+          spawnFloatingReaction(r.emoji, r.senderName);
+        })
+      );
+
+      // Incoming WebRTC signals
+      unsubs.push(
+        subscribeIncomingSignals(roomCode, myId, async (sig) => {
+          try {
+            const peer = ensurePeer(sig.fromUid, sig.channel);
+            const parsed = JSON.parse(sig.payload);
+            if (sig.type === "offer") {
+              await peer.pc.setRemoteDescription(new RTCSessionDescription(parsed));
+              for (const c of peer.pendingCandidates) {
+                await peer.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+              }
+              peer.pendingCandidates = [];
+              const answer = await peer.pc.createAnswer();
+              await peer.pc.setLocalDescription(answer);
+              await sendWebRTCSignal(roomCode, {
+                fromUid: myId,
+                toUid: sig.fromUid,
+                type: "answer",
+                channel: sig.channel,
+                payload: JSON.stringify(answer),
+              });
+            } else if (sig.type === "answer") {
+              if (peer.pc.signalingState === "have-local-offer") {
+                await peer.pc.setRemoteDescription(new RTCSessionDescription(parsed));
+                for (const c of peer.pendingCandidates) {
+                  await peer.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+                }
+                peer.pendingCandidates = [];
+              }
+            } else if (sig.type === "candidate") {
+              if (peer.pc.remoteDescription) {
+                await peer.pc.addIceCandidate(new RTCIceCandidate(parsed)).catch(() => {});
+              } else {
+                peer.pendingCandidates.push(parsed);
+              }
+            }
+          } catch {
+            // ignore stale signal errors
+          } finally {
+            void deleteWebRTCSignal(roomCode, sig.id);
+          }
+        })
+      );
+
+      return () => {
+        unsubs.forEach((u) => u());
+        void removeParticipant(roomCode, myId);
+        Object.values(peersRef.current).forEach((p) => p.pc.close());
+        Object.values(screenPeersRef.current).forEach((p) => p.pc.close());
+        peersRef.current = {};
+        screenPeersRef.current = {};
+      };
+    }
+
+    // Fallback: BroadcastChannel cross-tab realtime sync in local guest mode
     let bc: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== "undefined") {
       bc = new BroadcastChannel(`intelmeet-room-${roomCode}`);
@@ -485,7 +633,7 @@ export default function Room() {
             return next;
           });
         } else if (data.type === "chat-message") {
-          setMessages((prev) => [...prev, data.msg]);
+          setLocalMessages((prev) => [...prev, data.msg]);
           setSideTab((cur) => {
             if (cur !== "chat") setUnreadCount((n) => n + 1);
             return cur;
@@ -493,7 +641,7 @@ export default function Room() {
         } else if (data.type === "emoji-reaction") {
           spawnFloatingReaction(data.emoji, data.userName || "Guest");
         } else if (data.type === "message-reaction") {
-          toggleMessageReaction(data.msgId, data.emoji, data.userId, false);
+          toggleLocalMessageReaction(data.msgId, data.emoji, data.userId);
         } else if (data.type === "raise-hand") {
           setParticipants((prev) => ({
             ...prev,
@@ -522,265 +670,52 @@ export default function Room() {
       };
     }
 
-    // Real Socket.IO + WebRTC when backend is configured
-    let socket: Socket | null = null;
-    if (useApi && import.meta.env.VITE_API_URL) {
-      socket = io(import.meta.env.VITE_API_URL, {
-        transports: ["websocket", "polling"],
-      });
-      socketRef.current = socket;
-
-      socket.emit("join-room", { roomCode, userId: myId, userName: myName });
-
-      socket.on("existing-users", (others: Array<{ userId: string; userName: string }>) => {
-        setParticipants((prev) => {
-          const next = { ...prev };
-          others.forEach((u) => {
-            next[u.userId] = { name: u.userName, audioEnabled: true, videoEnabled: true };
-          });
-          return next;
-        });
-      });
-
-      socket.on("user-joined", ({ userId, userName }: { userId: string; userName: string }) => {
-        setParticipants((prev) => ({
-          ...prev,
-          [userId]: { name: userName, audioEnabled: true, videoEnabled: true },
-        }));
-        createCameraPeer(userId, localStreamRef.current, true);
-      });
-
-      socket.on("user-left", ({ userId }: { userId: string }) => {
-        peersRef.current[userId]?.pc.close();
-        peersRef.current[userId]?.screenPc?.close();
-        delete peersRef.current[userId];
-        setRemoteStreams((prev) => {
-          const n = { ...prev };
-          delete n[userId];
-          return n;
-        });
-        setRemoteScreenStreams((prev) => {
-          const n = { ...prev };
-          delete n[userId];
-          return n;
-        });
-        setParticipants((prev) => {
-          const n = { ...prev };
-          delete n[userId];
-          return n;
-        });
-      });
-
-      socket.on(
-        "offer",
-        async ({
-          senderId,
-          offer,
-          type,
-        }: {
-          senderId: string;
-          offer: RTCSessionDescriptionInit;
-          type: "camera" | "screen";
-        }) => {
-          if (type === "screen") {
-            const pc = new RTCPeerConnection(STUN);
-            if (!peersRef.current[senderId]) {
-              peersRef.current[senderId] = {
-                pc: new RTCPeerConnection(STUN),
-                cameraStream: null,
-                screenStream: null,
-                screenPc: pc,
-              };
-            } else {
-              peersRef.current[senderId].screenPc = pc;
-            }
-            pc.ontrack = (e) =>
-              setRemoteScreenStreams((prev) => ({ ...prev, [senderId]: e.streams[0] }));
-            pc.onicecandidate = (e) => {
-              if (e.candidate) {
-                socket?.emit("ice-candidate", {
-                  targetId: senderId,
-                  candidate: e.candidate,
-                  type: "screen",
-                });
-              }
-            };
-            await pc.setRemoteDescription(new RTCSessionDescription(offer));
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            socket?.emit("answer", { targetId: senderId, answer, type: "screen" });
-          } else {
-            const pc = createCameraPeer(senderId, localStreamRef.current, false);
-            if (!pc) return;
-            await pc.setRemoteDescription(new RTCSessionDescription(offer));
-            const answer = await pc.createAnswer();
-            await pc.setLocalDescription(answer);
-            socket?.emit("answer", { targetId: senderId, answer, type: "camera" });
-          }
-        }
-      );
-
-      socket.on(
-        "answer",
-        async ({
-          senderId,
-          answer,
-          type,
-        }: {
-          senderId: string;
-          answer: RTCSessionDescriptionInit;
-          type: "camera" | "screen";
-        }) => {
-          const peer = peersRef.current[senderId];
-          if (!peer) return;
-          const pc = type === "screen" ? peer.screenPc : peer.pc;
-          if (pc) await pc.setRemoteDescription(new RTCSessionDescription(answer));
-        }
-      );
-
-      socket.on(
-        "ice-candidate",
-        async ({
-          senderId,
-          candidate,
-          type,
-        }: {
-          senderId: string;
-          candidate: RTCIceCandidateInit;
-          type: "camera" | "screen";
-        }) => {
-          const peer = peersRef.current[senderId];
-          if (!peer) return;
-          const pc = type === "screen" ? peer.screenPc : peer.pc;
-          if (pc) await pc.addIceCandidate(new RTCIceCandidate(candidate));
-        }
-      );
-
-      socket.on("chat-message", (msg: ChatMsg) => {
-        setMessages((prev) => [...prev, { ...msg, id: msg.id || `m_${Date.now()}` }]);
-        setSideTab((cur) => {
-          if (cur !== "chat") setUnreadCount((n) => n + 1);
-          return cur;
-        });
-      });
-
-      socket.on(
-        "emoji-reaction",
-        ({ emoji, userName }: { emoji: string; userName: string }) => {
-          spawnFloatingReaction(emoji, userName || "Guest");
-        }
-      );
-
-      socket.on(
-        "message-reaction",
-        ({ msgId, emoji, userId }: { msgId: string; emoji: string; userId: string }) => {
-          toggleMessageReaction(msgId, emoji, userId, false);
-        }
-      );
-
-      socket.on(
-        "screen-share-started",
-        ({ userId, userName }: { userId: string; userName: string }) => {
-          setParticipants((prev) => ({
-            ...prev,
-            [userId]: { ...(prev[userId] || { name: userName }), isScreenSharing: true },
-          }));
-        }
-      );
-
-      socket.on("screen-share-stopped", ({ userId }: { userId: string }) => {
-        setParticipants((prev) => ({
-          ...prev,
-          [userId]: { ...(prev[userId] || { name: "" }), isScreenSharing: false },
-        }));
-        setRemoteScreenStreams((prev) => {
-          const n = { ...prev };
-          delete n[userId];
-          return n;
-        });
-      });
-
-      socket.on("raise-hand", ({ userId, userName }: { userId: string; userName: string }) => {
-        setParticipants((prev) => ({
-          ...prev,
-          [userId]: { ...(prev[userId] || { name: userName }), isHandRaised: true },
-        }));
-        pushHandNotice(userId, userName, true);
-      });
-
-      socket.on("lower-hand", ({ userId }: { userId: string }) => {
-        setParticipants((prev) => {
-          const name = prev[userId]?.name || "Someone";
-          pushHandNotice(userId, name, false);
-          return {
-            ...prev,
-            [userId]: { ...(prev[userId] || { name }), isHandRaised: false },
-          };
-        });
-      });
-
-      socket.on(
-        "media-state",
-        ({ userId, audio, video }: { userId: string; audio: boolean; video: boolean }) => {
-          setParticipants((prev) => ({
-            ...prev,
-            [userId]: {
-              ...(prev[userId] || { name: "Guest" }),
-              audioEnabled: audio,
-              videoEnabled: video,
-            },
-          }));
-        }
-      );
-    }
-
     return () => {
       bc?.postMessage({ type: "leave", userId: myId });
       bc?.close();
       channelRef.current = null;
-      if (socket) {
-        socket.emit("leave-room", { roomCode, userId: myId });
-        socket.disconnect();
-        socketRef.current = null;
-      }
-      Object.values(peersRef.current).forEach((p) => {
-        p.pc.close();
-        p.screenPc?.close();
-      });
-      peersRef.current = {};
     };
-  }, [
-    hasJoined,
-    roomCode,
-    displayName,
-    useApi,
-    createCameraPeer,
-    spawnFloatingReaction,
-    pushHandNotice,
-    toggleMessageReaction,
-  ]);
+  }, [hasJoined, isFirebaseAuth, cloudRoomActive, roomCode, displayName, ensurePeer, spawnFloatingReaction, pushHandNotice]);
 
-  // Cleanup camera on unmount
   useEffect(() => {
     return () => {
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
-  const broadcastMediaState = useCallback(
-    (audio: boolean, video: boolean) => {
-      const payload = {
-        type: "media-state",
-        roomCode,
-        userId: myIdRef.current,
-        userName: displayName,
-        audio,
-        video,
-      };
-      channelRef.current?.postMessage(payload);
-      socketRef.current?.emit("media-state", payload);
+  const syncMyPresence = useCallback(
+    (patch: { audio?: boolean; video?: boolean; hand?: boolean; screen?: boolean }) => {
+      const audio = patch.audio ?? !isMuted;
+      const video = patch.video ?? !isVideoOff;
+      const hand = patch.hand ?? isHandRaised;
+      const screen = patch.screen ?? isScreenSharing;
+
+      if (cloudRoomActive && hasJoined) {
+        void upsertParticipant(
+          roomCode,
+          {
+            uid: myIdRef.current,
+            displayName: displayName.trim() || "Participant",
+            photoURL: authUser?.avatarUrl || "",
+            audioEnabled: audio,
+            videoEnabled: video,
+            isHandRaised: hand,
+            isScreenSharing: screen,
+          },
+          false
+        ).catch(() => {});
+      } else {
+        channelRef.current?.postMessage({
+          type: "media-state",
+          roomCode,
+          userId: myIdRef.current,
+          userName: displayName,
+          audio,
+          video,
+        });
+      }
     },
-    [roomCode, displayName]
+    [cloudRoomActive, hasJoined, roomCode, displayName, authUser?.avatarUrl, isMuted, isVideoOff, isHandRaised, isScreenSharing]
   );
 
   const toggleMute = useCallback(() => {
@@ -788,36 +723,16 @@ export default function Room() {
     const track = localStream?.getAudioTracks()[0];
     if (track) track.enabled = !nextMuted;
     setIsMuted(nextMuted);
-    broadcastMediaState(!nextMuted, !isVideoOff);
-  }, [isMuted, isVideoOff, localStream, broadcastMediaState]);
+    syncMyPresence({ audio: !nextMuted });
+  }, [isMuted, localStream, syncMyPresence]);
 
   const toggleVideo = useCallback(() => {
     const nextOff = !isVideoOff;
     const track = localStream?.getVideoTracks()[0];
     if (track) track.enabled = !nextOff;
     setIsVideoOff(nextOff);
-    broadcastMediaState(!isMuted, !nextOff);
-  }, [isMuted, isVideoOff, localStream, broadcastMediaState]);
-
-  const sendEmojiReaction = useCallback(
-    (emoji: string) => {
-      const sender = displayName.trim() || "You";
-      spawnFloatingReaction(emoji, sender);
-      channelRef.current?.postMessage({
-        type: "emoji-reaction",
-        emoji,
-        userId: myIdRef.current,
-        userName: sender,
-      });
-      socketRef.current?.emit("emoji-reaction", {
-        roomCode,
-        emoji,
-        userId: myIdRef.current,
-        userName: sender,
-      });
-    },
-    [roomCode, displayName, spawnFloatingReaction]
-  );
+    syncMyPresence({ video: !nextOff });
+  }, [isVideoOff, localStream, syncMyPresence]);
 
   const toggleHandRaise = useCallback(() => {
     const next = !isHandRaised;
@@ -825,25 +740,83 @@ export default function Room() {
     const name = displayName.trim() || "You";
     setIsHandRaised(next);
     pushHandNotice(myId, name, next);
-    if (next) {
-      channelRef.current?.postMessage({ type: "raise-hand", userId: myId, userName: name });
-      socketRef.current?.emit("raise-hand", { roomCode, userId: myId, userName: name });
-    } else {
-      channelRef.current?.postMessage({ type: "lower-hand", userId: myId, userName: name });
-      socketRef.current?.emit("lower-hand", { roomCode, userId: myId });
+    syncMyPresence({ hand: next });
+    if (!cloudRoomActive) {
+      channelRef.current?.postMessage({
+        type: next ? "raise-hand" : "lower-hand",
+        userId: myId,
+        userName: name,
+      });
     }
-  }, [isHandRaised, roomCode, displayName, pushHandNotice]);
+  }, [isHandRaised, displayName, cloudRoomActive, pushHandNotice, syncMyPresence]);
+
+  const sendEmojiReaction = useCallback(
+    (emoji: string) => {
+      const sender = displayName.trim() || "You";
+      spawnFloatingReaction(emoji, sender);
+      if (cloudRoomActive) {
+        void sendCloudFloatingReaction(roomCode, myIdRef.current, sender, emoji).catch(() => {});
+      } else {
+        channelRef.current?.postMessage({
+          type: "emoji-reaction",
+          emoji,
+          userId: myIdRef.current,
+          userName: sender,
+        });
+      }
+    },
+    [cloudRoomActive, roomCode, displayName, spawnFloatingReaction]
+  );
+
+  function toggleLocalMessageReaction(msgId: string, emoji: string, actorId: string) {
+    setLocalMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId) return m;
+        const nextReactions = { ...(m.reactions || {}) };
+        const set = new Set(nextReactions[emoji] || []);
+        if (set.has(actorId)) set.delete(actorId);
+        else set.add(actorId);
+        if (set.size === 0) delete nextReactions[emoji];
+        else nextReactions[emoji] = Array.from(set);
+        return { ...m, reactions: nextReactions };
+      })
+    );
+  }
+
+  const handleToggleMessageReaction = (msgId: string, emoji: string) => {
+    if (msgId === "sys_welcome") return;
+    const myId = myIdRef.current;
+    if (cloudRoomActive) {
+      const existing = cloudMsgReactions.find(
+        (r) => r.messageId === msgId && r.userId === myId && r.emoji === emoji
+      );
+      void toggleCloudMessageReaction(
+        roomCode,
+        msgId,
+        myId,
+        emoji,
+        Boolean(existing),
+        existing?.id
+      ).catch(() => {});
+      return;
+    }
+    toggleLocalMessageReaction(msgId, emoji, myId);
+    channelRef.current?.postMessage({
+      type: "message-reaction",
+      msgId,
+      emoji,
+      userId: myId,
+    });
+  };
 
   const stopScreenShare = useCallback(async () => {
     screenStream?.getTracks().forEach((t) => t.stop());
     setScreenStream(null);
     setIsScreenSharing(false);
-    socketRef.current?.emit("screen-share-stopped", { roomCode, userId: myIdRef.current });
-    Object.values(peersRef.current).forEach((p) => {
-      p.screenPc?.close();
-      p.screenPc = undefined;
-    });
-  }, [screenStream, roomCode]);
+    syncMyPresence({ screen: false });
+    Object.values(screenPeersRef.current).forEach((p) => p.pc.close());
+    screenPeersRef.current = {};
+  }, [screenStream, syncMyPresence]);
 
   const toggleScreenShare = useCallback(async () => {
     if (isScreenSharing) {
@@ -856,18 +829,29 @@ export default function Room() {
         audio: true,
       });
       setScreenStream(display);
+      screenStreamRef.current = display;
       setIsScreenSharing(true);
       if (localScreenRef.current) localScreenRef.current.srcObject = display;
-      socketRef.current?.emit("screen-share-started", {
-        roomCode,
-        userId: myIdRef.current,
-        userName: displayName,
-      });
-      Object.keys(peersRef.current).forEach((targetId) => {
-        createScreenPeer(targetId, display, true);
-      });
+      syncMyPresence({ screen: true });
+
+      if (isFirebaseAuth) {
+        for (const peerUid of Object.keys(participants)) {
+          if (participants[peerUid]?.isSample) continue;
+          const peer = ensurePeer(peerUid, "screen");
+          const offer = await peer.pc.createOffer();
+          await peer.pc.setLocalDescription(offer);
+          await sendWebRTCSignal(roomCode, {
+            fromUid: myIdRef.current,
+            toUid: peerUid,
+            type: "offer",
+            channel: "screen",
+            payload: JSON.stringify(offer),
+          });
+        }
+      }
+
       display.getVideoTracks()[0].addEventListener("ended", () => {
-        stopScreenShare();
+        void stopScreenShare();
       });
     } catch (err: unknown) {
       if (err instanceof Error && err.name !== "NotAllowedError") {
@@ -878,7 +862,7 @@ export default function Room() {
         });
       }
     }
-  }, [isScreenSharing, stopScreenShare, roomCode, displayName, createScreenPeer, toast]);
+  }, [isScreenSharing, stopScreenShare, syncMyPresence, isFirebaseAuth, participants, ensurePeer, roomCode, toast]);
 
   const startRecording = () => {
     const sourceStream = screenStream || localStream;
@@ -919,7 +903,7 @@ export default function Room() {
       await saveLocalRecording(
         {
           id: `rec_${Date.now().toString(36)}`,
-          meetingId: meetingMeta?.id || roomCode,
+          meetingId: localMeta?.id || roomCode,
           meetingTitle,
           roomCode,
           duration: meetingTime,
@@ -929,21 +913,6 @@ export default function Room() {
         },
         blob
       );
-
-      if (useApi && import.meta.env.VITE_API_URL) {
-        const formData = new FormData();
-        formData.append("recording", blob, `meeting-${Date.now()}.webm`);
-        formData.append("meetingId", roomCode);
-        formData.append("meetingTitle", meetingTitle);
-        formData.append("duration", String(meetingTime));
-        const token = localStorage.getItem("meetspace_token");
-        fetch(`${import.meta.env.VITE_API_URL}/api/recordings/upload`, {
-          method: "POST",
-          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-          body: formData,
-        }).catch(() => {});
-      }
-
       toast({
         title: "Recording saved!",
         description: "Available anytime in your Recordings library.",
@@ -959,16 +928,34 @@ export default function Room() {
     if (e) e.preventDefault();
     const content = (overrideText ?? chatMessage).trim();
     if (!content) return;
-    const msg: ChatMsg = {
-      id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      senderId: myIdRef.current,
-      sender: displayName.trim() || "You",
-      text: content,
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-    setMessages((prev) => [...prev, msg]);
-    channelRef.current?.postMessage({ type: "chat-message", userId: myIdRef.current, msg });
-    socketRef.current?.emit("chat-message", { ...msg, roomCode });
+    const sender = displayName.trim() || "You";
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    if (cloudRoomActive) {
+      void sendCloudMessage(roomCode, {
+        senderId: myIdRef.current,
+        senderName: sender,
+        text: content,
+        time,
+      }).catch(() => {
+        toast({
+          title: "Message failed to send",
+          description: "Please check your connection and try again.",
+          variant: "destructive",
+        });
+      });
+    } else {
+      const msg: ChatMsg = {
+        id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        senderId: myIdRef.current,
+        sender,
+        text: content,
+        time,
+      };
+      setLocalMessages((prev) => [...prev, msg]);
+      channelRef.current?.postMessage({ type: "chat-message", userId: myIdRef.current, msg });
+    }
+
     if (overrideText === undefined) setChatMessage("");
     setShowEmojiPicker(false);
   };
@@ -991,6 +978,12 @@ export default function Room() {
     setNotes(val);
     saveRoomNotes(roomCode, val);
     setNotesSaved(true);
+    if (cloudRoomActive) {
+      if (notesTimerRef.current) window.clearTimeout(notesTimerRef.current);
+      notesTimerRef.current = window.setTimeout(() => {
+        void updateCloudNotes(roomCode, val, myIdRef.current).catch(() => {});
+      }, 600);
+    }
     setTimeout(() => setNotesSaved(false), 1200);
   };
 
@@ -1004,27 +997,121 @@ export default function Room() {
     URL.revokeObjectURL(url);
   };
 
-  const handleJoinRoom = () => {
-    const finalName = displayName.trim() || "Guest Host";
-    if (!authUser) {
-      enterDemo(finalName);
-    } else if (finalName !== authUser.name && !useApi) {
-      updateProfileName(finalName);
+  const handleJoinRoom = async (asGuestFallback = false) => {
+    const finalName = displayName.trim() || authUser?.name || "Guest Host";
+    setJoinError(null);
+    setJoining(true);
+    try {
+      if (isFirebaseAuth && authUser) {
+        const mtg = await joinOrCreateCloudMeeting(
+          roomCode,
+          { uid: authUser.id, displayName: finalName, photoURL: authUser.avatarUrl || "" },
+          meetingTitle
+        );
+        const targetCode = mtg.roomCode;
+        setMeetingTitle(mtg.title);
+        if (mtg.notes && !notes) setNotes(mtg.notes);
+        await upsertParticipant(
+          targetCode,
+          {
+            uid: authUser.id,
+            displayName: finalName,
+            photoURL: authUser.avatarUrl || "",
+            audioEnabled: !isMuted,
+            videoEnabled: !isVideoOff,
+            isHandRaised: false,
+            isScreenSharing: false,
+          },
+          true
+        );
+        if (targetCode !== roomCode) {
+          setLocation(`/room/${targetCode}`);
+        }
+        setCloudRoomActive(true);
+        setHasJoined(true);
+        return;
+      }
+
+      if (!asGuestFallback && !authUser) {
+        enterDemo(finalName);
+      } else if (finalName !== authUser?.name) {
+        updateProfileName(finalName);
+      }
+      setCloudRoomActive(false);
+      setHasJoined(true);
+    } catch (err) {
+      setCloudRoomActive(false);
+      setJoinError(
+        err instanceof Error && !err.message.startsWith("{")
+          ? err.message
+          : "This meeting room isn't available to join right now."
+      );
+      toast({
+        title: "Could not join cloud room",
+        description: "Joined in local guest mode instead.",
+        variant: "destructive",
+      });
+      setHasJoined(true);
+    } finally {
+      setJoining(false);
     }
-    setHasJoined(true);
+  };
+
+  const handleGoogleJoin = async () => {
+    setJoinError(null);
+    const signedIn = await signInWithGoogle();
+    if (!signedIn) return;
+    setDisplayName(signedIn.name);
+    setJoining(true);
+    try {
+      const mtg = await joinOrCreateCloudMeeting(
+        roomCode,
+        { uid: signedIn.id, displayName: signedIn.name, photoURL: signedIn.avatarUrl || "" },
+        meetingTitle
+      );
+      const targetCode = mtg.roomCode;
+      setMeetingTitle(mtg.title);
+      if (mtg.notes) setNotes(mtg.notes);
+      myIdRef.current = signedIn.id;
+      await upsertParticipant(
+        targetCode,
+        {
+          uid: signedIn.id,
+          displayName: signedIn.name,
+          photoURL: signedIn.avatarUrl || "",
+          audioEnabled: !isMuted,
+          videoEnabled: !isVideoOff,
+          isHandRaised: false,
+          isScreenSharing: false,
+        },
+        true
+      );
+      if (targetCode !== roomCode) {
+        setLocation(`/room/${targetCode}`);
+      }
+      setCloudRoomActive(true);
+      setHasJoined(true);
+    } catch {
+      setCloudRoomActive(false);
+      toast({ title: "Signed in! Click Join Meeting Now to enter." });
+    } finally {
+      setJoining(false);
+    }
   };
 
   const leaveMeeting = () => {
     if (isRecording) stopRecording();
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
     screenStream?.getTracks().forEach((t) => t.stop());
-    channelRef.current?.postMessage({ type: "leave", userId: myIdRef.current });
-    socketRef.current?.emit("leave-room", { roomCode, userId: myIdRef.current });
-    socketRef.current?.disconnect();
+    if (cloudRoomActive) {
+      void removeParticipant(roomCode, myIdRef.current);
+    } else {
+      channelRef.current?.postMessage({ type: "leave", userId: myIdRef.current });
+    }
     setLocation(authUser ? "/dashboard" : "/");
   };
 
-  // Keyboard shortcuts when inside room
+  // Keyboard shortcuts
   useEffect(() => {
     if (!hasJoined) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1041,7 +1128,6 @@ export default function Room() {
     return () => window.removeEventListener("keydown", onKey);
   }, [hasJoined, toggleMute, toggleVideo, toggleHandRaise]);
 
-  // Toggle sample guest tiles in solo demo mode so users can experience a multi-tile layout
   const toggleSamplePreview = () => {
     const next = !previewSampleGuests;
     setPreviewSampleGuests(next);
@@ -1063,16 +1149,18 @@ export default function Room() {
           isSample: true,
         },
       }));
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `sample_${Date.now()}`,
-          senderId: "sample_maya",
-          sender: "Maya Nair",
-          text: "Hey! The audio and video grid look super sharp today 👋✨",
-          time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        },
-      ]);
+      if (!isFirebaseAuth) {
+        setLocalMessages((prev) => [
+          ...prev,
+          {
+            id: `sample_${Date.now()}`,
+            senderId: "sample_maya",
+            sender: "Maya Nair",
+            text: "Hey! The audio and video grid look super sharp today 👋✨",
+            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          },
+        ]);
+      }
       spawnFloatingReaction("🎉", "Maya Nair");
     } else {
       setParticipants((prev) => {
@@ -1084,7 +1172,7 @@ export default function Room() {
     }
   };
 
-  // ── PRE-JOIN LOBBY (GREEN ROOM) ────────────────────────────────────
+  // ── PRE-JOIN LOBBY ────────────────────────────────────────────────
   if (!hasJoined) {
     return (
       <div className="min-h-screen bg-background text-foreground flex flex-col">
@@ -1103,7 +1191,6 @@ export default function Room() {
 
         <main className="flex-1 flex items-center justify-center p-5 sm:p-8">
           <div className="max-w-4xl w-full grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-            {/* Video Preview */}
             <div className="lg:col-span-7 space-y-3">
               <div className="relative aspect-video rounded-2xl overflow-hidden bg-slate-900 border border-white/10 shadow-2xl">
                 {localStream && !isVideoOff ? (
@@ -1116,14 +1203,23 @@ export default function Room() {
                   />
                 ) : (
                   <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-slate-900 to-slate-950">
-                    <div
-                      className={`w-20 h-20 rounded-full flex items-center justify-center text-3xl font-display font-bold shadow-xl ${avatarColorFor(
-                        displayName
-                      )}`}
-                    >
-                      {(displayName || "G")[0]?.toUpperCase()}
-                    </div>
-                    <p className="text-xs text-slate-400">
+                    {authUser?.avatarUrl ? (
+                      <img
+                        src={authUser.avatarUrl}
+                        alt={displayName}
+                        className="w-20 h-20 rounded-full object-cover border-2 border-teal-400/50 shadow-xl"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <div
+                        className={`w-20 h-20 rounded-full flex items-center justify-center text-3xl font-display font-bold shadow-xl ${avatarColorFor(
+                          displayName
+                        )}`}
+                      >
+                        {(displayName || "G")[0]?.toUpperCase()}
+                      </div>
+                    )}
+                    <p className="text-xs text-slate-400 px-4 text-center">
                       {mediaError || "Camera is turned off"}
                     </p>
                   </div>
@@ -1134,9 +1230,7 @@ export default function Room() {
                     type="button"
                     onClick={toggleMute}
                     className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                      isMuted
-                        ? "bg-red-500 text-white"
-                        : "bg-white/12 text-white hover:bg-white/20"
+                      isMuted ? "bg-red-500 text-white" : "bg-white/12 text-white hover:bg-white/20"
                     }`}
                     title={isMuted ? "Unmute" : "Mute"}
                   >
@@ -1146,66 +1240,104 @@ export default function Room() {
                     type="button"
                     onClick={toggleVideo}
                     className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                      isVideoOff
-                        ? "bg-red-500 text-white"
-                        : "bg-white/12 text-white hover:bg-white/20"
+                      isVideoOff ? "bg-red-500 text-white" : "bg-white/12 text-white hover:bg-white/20"
                     }`}
                     title={isVideoOff ? "Turn on camera" : "Turn off camera"}
                   >
-                    {isVideoOff ? (
-                      <VideoOff className="w-4 h-4" />
-                    ) : (
-                      <VideoIcon className="w-4 h-4" />
-                    )}
+                    {isVideoOff ? <VideoOff className="w-4 h-4" /> : <VideoIcon className="w-4 h-4" />}
                   </button>
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 text-center">
-                Tip: Shortcuts inside the room — <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">M</kbd> mute,{" "}
+                Shortcuts inside room: <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">M</kbd> mute,{" "}
                 <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">V</kbd> camera,{" "}
                 <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">C</kbd> chat,{" "}
                 <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">R</kbd> reactions
               </p>
             </div>
 
-            {/* Join Card */}
-            <div className="lg:col-span-5 surface-panel rounded-2xl border border-white/10 p-6 sm:p-7 space-y-5">
+            <div className="lg:col-span-5 surface-panel rounded-2xl border border-white/10 p-6 sm:p-7 space-y-4">
               <div>
                 <p className="text-xs font-medium text-teal-400 uppercase tracking-wider mb-1">
-                  Ready to join?
+                  {isFirebaseAuth ? "Live Room Ready" : "Ready to join?"}
                 </p>
                 <h1 className="text-2xl font-bold text-slate-50">{meetingTitle}</h1>
                 <p className="text-xs text-slate-400 mt-1">
-                  Set your name and jump in — live chat, emojis, and reactions are ready.
+                  {isFirebaseAuth
+                    ? `Joining as ${authUser?.name} — real-time video, chat & emojis enabled.`
+                    : "Sign in with Google for live multi-device video & chat, or join as guest."}
                 </p>
               </div>
 
-              <div className="space-y-2">
+              {!isFirebaseAuth ? (
+                <>
+                  <GoogleSignInButton
+                    onClick={() => void handleGoogleJoin()}
+                    loading={signingInGoogle || joining}
+                    size="lg"
+                    label="Sign in with Google & Join"
+                    className="w-full h-12 text-sm"
+                  />
+
+                  {authError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3 text-xs text-amber-200 space-y-2"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+                        <span>{authError}</span>
+                      </div>
+                      {needsExternalBrowser && <OpenInBrowserLink url={externalUrl} className="w-full" />}
+                    </div>
+                  )}
+
+                  <div className="relative py-1">
+                    <div className="absolute inset-0 flex items-center">
+                      <span className="w-full border-t border-white/[0.08]" />
+                    </div>
+                    <div className="relative flex justify-center text-[10px] uppercase">
+                      <span className="bg-[#111720] px-2.5 text-slate-500">or join as guest</span>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+
+              <div className="space-y-1.5">
                 <label className="text-xs font-medium text-slate-300" htmlFor="lobby-name">
-                  Your Display Name
+                  Display Name
                 </label>
                 <Input
                   id="lobby-name"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Enter your name"
-                  onKeyDown={(e) => e.key === "Enter" && handleJoinRoom()}
+                  onKeyDown={(e) => e.key === "Enter" && void handleJoinRoom()}
                   className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
                 />
               </div>
 
               <Button
                 id="join-meeting-now"
-                onClick={handleJoinRoom}
-                className="w-full h-12 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-semibold text-base shadow-xl shadow-teal-950/50 cursor-pointer"
+                disabled={joining}
+                onClick={() => void handleJoinRoom(!isFirebaseAuth)}
+                className={`w-full h-11 rounded-xl font-semibold text-sm cursor-pointer ${
+                  isFirebaseAuth
+                    ? "bg-teal-500 hover:bg-teal-400 text-slate-950 h-12 text-base shadow-xl shadow-teal-950/50"
+                    : "bg-slate-800 hover:bg-teal-500 hover:text-slate-950 text-slate-100"
+                }`}
               >
-                Join Meeting Now
+                {joining
+                  ? "Joining..."
+                  : isFirebaseAuth
+                  ? "Join Meeting Now"
+                  : "Continue in Guest Preview"}
               </Button>
 
               <button
                 type="button"
                 onClick={copyMeetingLink}
-                className="w-full flex items-center justify-center gap-2 text-xs text-slate-400 hover:text-slate-100 py-1.5 transition-colors cursor-pointer"
+                className="w-full flex items-center justify-center gap-2 text-xs text-slate-400 hover:text-slate-100 py-1 transition-colors cursor-pointer"
               >
                 {linkCopied ? (
                   <>
@@ -1215,7 +1347,7 @@ export default function Room() {
                 ) : (
                   <>
                     <Link2 className="w-3.5 h-3.5" />
-                    Copy invite link for others
+                    Copy invite link to share
                   </>
                 )}
               </button>
@@ -1266,13 +1398,24 @@ export default function Room() {
 
       {/* Main Stage Column */}
       <div className="flex-1 flex flex-col min-w-0 relative">
-        {/* Top Bar */}
         <header className="h-14 px-4 sm:px-6 flex items-center justify-between border-b border-white/[0.06] bg-[#0B0F14]/90 backdrop-blur-md z-10 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <BrandLogo size="sm" showText={false} />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-sm font-semibold text-slate-100 truncate">{meetingTitle}</h1>
+                {cloudRoomActive ? (
+                  <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
+                    Live Cloud
+                  </span>
+                ) : joinError ? (
+                  <span
+                    title={joinError}
+                    className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-semibold"
+                  >
+                    Local Mode
+                  </span>
+                ) : null}
                 {isRecording && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 border border-red-500/35 text-red-300 text-[10px] font-semibold">
                     <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
@@ -1293,7 +1436,7 @@ export default function Room() {
               <button
                 type="button"
                 onClick={toggleSamplePreview}
-                className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
+                className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   previewSampleGuests
                     ? "bg-teal-500/15 border-teal-500/40 text-teal-300"
                     : "bg-white/[0.04] border-white/10 text-slate-300 hover:bg-white/[0.08]"
@@ -1307,7 +1450,7 @@ export default function Room() {
             <button
               type="button"
               onClick={copyMeetingLink}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all border cursor-pointer ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all border cursor-pointer whitespace-nowrap shrink-0 ${
                 linkCopied
                   ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
                   : "bg-white/[0.05] border-white/10 text-slate-200 hover:bg-white/[0.1]"
@@ -1344,7 +1487,6 @@ export default function Room() {
         {/* Video Stage */}
         <div className="flex-1 overflow-hidden p-3 sm:p-5 flex items-center justify-center relative">
           {spotlightStream ? (
-            /* Spotlight / Screen share view */
             <div className="w-full h-full flex flex-col lg:flex-row gap-3">
               {isScreenSharing ? (
                 <SpotlightVideo
@@ -1363,6 +1505,7 @@ export default function Room() {
                   videoRef={localVideoRef}
                   hasStream={Boolean(localStream && !isVideoOff)}
                   name={displayName}
+                  avatarUrl={authUser?.avatarUrl || undefined}
                   isMuted={isMuted}
                   isHandRaised={isHandRaised}
                   compact
@@ -1384,7 +1527,6 @@ export default function Room() {
               </div>
             </div>
           ) : (
-            /* Adaptive Video Grid */
             <div
               className={`w-full h-full max-w-6xl mx-auto grid gap-3 sm:gap-4 content-center ${
                 participantCount === 1
@@ -1400,6 +1542,7 @@ export default function Room() {
                 videoRef={localVideoRef}
                 hasStream={Boolean(localStream && !isVideoOff)}
                 name={displayName}
+                avatarUrl={authUser?.avatarUrl || undefined}
                 isMuted={isMuted}
                 isHandRaised={isHandRaised}
               />
@@ -1428,11 +1571,14 @@ export default function Room() {
             </div>
           )}
 
-          {/* Subtle solo helper pill */}
           {participantCount === 1 && (
             <div className="absolute bottom-4 left-1/2 -translate-x-1/2 hidden sm:flex items-center gap-2.5 bg-slate-900/90 backdrop-blur-xl border border-white/10 rounded-full px-4 py-2 text-xs text-slate-300 shadow-xl whitespace-nowrap">
               <UserPlus className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-              <span>Open invite link in another tab to test live chat &amp; emojis!</span>
+              <span>
+                {isFirebaseAuth
+                  ? "Share invite link so anyone can join this live video room!"
+                  : "Open invite link in another tab to test live chat & emojis!"}
+              </span>
               <button
                 type="button"
                 onClick={toggleSamplePreview}
@@ -1446,7 +1592,6 @@ export default function Room() {
 
         {/* Bottom Floating Control Dock */}
         <footer className="pb-4 pt-2 px-3 sm:px-6 flex items-center justify-center relative z-20 shrink-0">
-          {/* Reaction Picker Popover */}
           {showReactionBar && (
             <div className="absolute bottom-20 left-1/2 -translate-x-1/2 surface-glass border border-white/12 rounded-full px-2.5 py-2 flex items-center gap-1 shadow-2xl">
               {QUICK_REACTIONS.map((r) => (
@@ -1481,27 +1626,19 @@ export default function Room() {
               inactiveClass="bg-red-500/90 hover:bg-red-500 text-white"
               title={isVideoOff ? "Turn on camera (V)" : "Turn off camera (V)"}
             >
-              {isVideoOff ? (
-                <VideoOff className="w-4 h-4 sm:w-5 sm:h-5" />
-              ) : (
-                <VideoIcon className="w-4 h-4 sm:w-5 sm:h-5" />
-              )}
+              {isVideoOff ? <VideoOff className="w-4 h-4 sm:w-5 sm:h-5" /> : <VideoIcon className="w-4 h-4 sm:w-5 sm:h-5" />}
             </DockButton>
 
             <div className="w-px h-6 bg-white/10 mx-0.5 hidden sm:block" />
 
             <DockButton
-              onClick={toggleScreenShare}
+              onClick={() => void toggleScreenShare()}
               active={isScreenSharing}
               activeClass="bg-teal-500 text-slate-950"
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
               title={isScreenSharing ? "Stop sharing" : "Share screen"}
             >
-              {isScreenSharing ? (
-                <MonitorX className="w-4 h-4 sm:w-5 sm:h-5" />
-              ) : (
-                <MonitorUp className="w-4 h-4 sm:w-5 sm:h-5" />
-              )}
+              {isScreenSharing ? <MonitorX className="w-4 h-4 sm:w-5 sm:h-5" /> : <MonitorUp className="w-4 h-4 sm:w-5 sm:h-5" />}
             </DockButton>
 
             <DockButton
@@ -1531,11 +1668,7 @@ export default function Room() {
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
               title={isRecording ? "Stop recording" : "Record meeting"}
             >
-              {isRecording ? (
-                <Square className="w-4 h-4 fill-current" />
-              ) : (
-                <Circle className="w-4 h-4 text-red-400 fill-red-400" />
-              )}
+              {isRecording ? <Square className="w-4 h-4 fill-current" /> : <Circle className="w-4 h-4 text-red-400 fill-red-400" />}
             </DockButton>
 
             <div className="w-px h-6 bg-white/10 mx-0.5 hidden sm:block" />
@@ -1585,10 +1718,9 @@ export default function Room() {
         </footer>
       </div>
 
-      {/* Side Drawer (Chat / People / Notes) */}
+      {/* Side Drawer */}
       {sideTab && (
         <aside className="fixed inset-0 sm:static sm:w-[340px] lg:w-[360px] bg-[#0E141C] border-l border-white/[0.08] flex flex-col z-40 shrink-0">
-          {/* Tabs Header */}
           <div className="h-14 px-3 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1 bg-white/[0.04] p-1 rounded-xl">
               <SideTabBtn
@@ -1620,7 +1752,6 @@ export default function Room() {
             </button>
           </div>
 
-          {/* CHAT TAB */}
           {sideTab === "chat" && (
             <>
               <div className="px-4 py-2 border-b border-white/[0.05] flex items-center justify-between text-[11px] text-slate-500">
@@ -1690,7 +1821,6 @@ export default function Room() {
                             {msg.text}
                           </div>
 
-                          {/* Hover Quick Emoji Reaction Picker on message */}
                           <div
                             className={`opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity absolute -top-7 ${
                               isSelf ? "right-0" : "left-0"
@@ -1700,7 +1830,7 @@ export default function Room() {
                               <button
                                 key={emoji}
                                 type="button"
-                                onClick={() => toggleMessageReaction(msg.id, emoji)}
+                                onClick={() => handleToggleMessageReaction(msg.id, emoji)}
                                 className="w-6 h-6 rounded-full hover:bg-white/10 hover:scale-125 transition-all flex items-center justify-center text-xs cursor-pointer"
                               >
                                 {emoji}
@@ -1709,7 +1839,6 @@ export default function Room() {
                           </div>
                         </div>
 
-                        {/* Stacked Reactions */}
                         {reactionEntries.length > 0 && (
                           <div className="flex flex-wrap gap-1 mt-1">
                             {reactionEntries.map(([emoji, users]) => {
@@ -1718,7 +1847,7 @@ export default function Room() {
                                 <button
                                   key={emoji}
                                   type="button"
-                                  onClick={() => toggleMessageReaction(msg.id, emoji)}
+                                  onClick={() => handleToggleMessageReaction(msg.id, emoji)}
                                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border transition-colors cursor-pointer ${
                                     reacted
                                       ? "bg-teal-500/20 border-teal-400/40 text-teal-200"
@@ -1739,7 +1868,6 @@ export default function Room() {
                 </div>
               </ScrollArea>
 
-              {/* Quick Emoji Strip + Input */}
               <div className="p-3 border-t border-white/[0.07] bg-[#0B1016] space-y-2 relative">
                 {showEmojiPicker && (
                   <div className="absolute bottom-[104px] right-3 z-50">
@@ -1798,7 +1926,6 @@ export default function Room() {
             </>
           )}
 
-          {/* PEOPLE TAB */}
           {sideTab === "people" && (
             <div className="flex-1 flex flex-col">
               <div className="p-3.5 border-b border-white/[0.06]">
@@ -1822,7 +1949,6 @@ export default function Room() {
               </div>
               <ScrollArea className="flex-1 p-3.5">
                 <div className="space-y-2">
-                  {/* Self */}
                   <div
                     className={`flex items-center gap-3 p-2.5 rounded-xl border ${
                       isHandRaised
@@ -1830,13 +1956,22 @@ export default function Room() {
                         : "bg-white/[0.04] border-white/[0.05]"
                     }`}
                   >
-                    <div
-                      className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${avatarColorFor(
-                        displayName
-                      )}`}
-                    >
-                      {displayName[0]?.toUpperCase()}
-                    </div>
+                    {authUser?.avatarUrl ? (
+                      <img
+                        src={authUser.avatarUrl}
+                        alt={displayName}
+                        className="w-9 h-9 rounded-full object-cover shrink-0"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <div
+                        className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${avatarColorFor(
+                          displayName
+                        )}`}
+                      >
+                        {displayName[0]?.toUpperCase()}
+                      </div>
+                    )}
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-medium text-slate-100 truncate">
                         {displayName} <span className="text-slate-500 text-xs">(You)</span>
@@ -1858,7 +1993,6 @@ export default function Room() {
                     </div>
                   </div>
 
-                  {/* Others */}
                   {participantEntries.map(([id, p]) => (
                     <div
                       key={id}
@@ -1873,6 +2007,7 @@ export default function Room() {
                           src={p.avatarUrl}
                           alt={p.name}
                           className="w-9 h-9 rounded-full object-cover object-top shrink-0"
+                          referrerPolicy="no-referrer"
                         />
                       ) : (
                         <div
@@ -1908,11 +2043,16 @@ export default function Room() {
             </div>
           )}
 
-          {/* NOTES TAB */}
           {sideTab === "notes" && (
             <div className="flex-1 flex flex-col p-4 gap-3">
               <div className="flex items-center justify-between text-xs text-slate-400">
-                <span>{notesSaved ? "Saved automatically" : "Shared scratchpad (local)"}</span>
+                <span>
+                  {notesSaved
+                    ? "Saved automatically"
+                    : isFirebaseAuth
+                    ? "Shared room notes (live)"
+                    : "Scratchpad (local)"}
+                </span>
                 <button
                   type="button"
                   onClick={downloadNotes}
@@ -1941,6 +2081,7 @@ function LocalTile({
   videoRef,
   hasStream,
   name,
+  avatarUrl,
   isMuted,
   isHandRaised,
   compact = false,
@@ -1948,6 +2089,7 @@ function LocalTile({
   videoRef: React.RefObject<HTMLVideoElement | null>;
   hasStream: boolean;
   name: string;
+  avatarUrl?: string;
   isMuted: boolean;
   isHandRaised: boolean;
   compact?: boolean;
@@ -1967,15 +2109,24 @@ function LocalTile({
       />
       {!hasStream && (
         <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-slate-800/70 via-slate-900 to-slate-950 gap-2">
-          <div
-            className={`${
-              compact ? "w-11 h-11 text-lg" : "w-20 h-20 text-3xl"
-            } rounded-full flex items-center justify-center font-display font-bold shadow-xl ${avatarColorFor(
-              name
-            )}`}
-          >
-            {(name || "Y")[0]?.toUpperCase()}
-          </div>
+          {avatarUrl ? (
+            <img
+              src={avatarUrl}
+              alt={name}
+              className={`${compact ? "w-11 h-11" : "w-20 h-20"} rounded-full object-cover border-2 border-teal-400/40 shadow-xl`}
+              referrerPolicy="no-referrer"
+            />
+          ) : (
+            <div
+              className={`${
+                compact ? "w-11 h-11 text-lg" : "w-20 h-20 text-3xl"
+              } rounded-full flex items-center justify-center font-display font-bold shadow-xl ${avatarColorFor(
+                name
+              )}`}
+            >
+              {(name || "Y")[0]?.toUpperCase()}
+            </div>
+          )}
         </div>
       )}
       <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/70 to-transparent pointer-events-none" />
@@ -1995,19 +2146,24 @@ function AvatarTile({
   participant: Participant;
   compact?: boolean;
 }) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const showImage = Boolean(participant.avatarUrl && !imgFailed);
+
   return (
     <div
       className={`relative bg-slate-900 rounded-2xl overflow-hidden border ${
-        participant.avatarUrl ? "border-teal-400/35 speaking-ring" : "border-white/10"
+        showImage ? "border-teal-400/35 speaking-ring" : "border-white/10"
       } shadow-2xl aspect-video flex items-center justify-center ${
         compact ? "w-40 lg:w-full shrink-0" : "w-full"
       }`}
     >
-      {participant.avatarUrl ? (
+      {showImage ? (
         <img
           src={participant.avatarUrl}
           alt={participant.name}
-          className="w-full h-full object-cover object-top"
+          onError={() => setImgFailed(true)}
+          className="absolute inset-0 w-full h-full object-cover object-top"
+          referrerPolicy="no-referrer"
         />
       ) : (
         <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-slate-800/80 to-slate-950">
@@ -2026,7 +2182,7 @@ function AvatarTile({
       <div className="absolute bottom-2.5 left-2.5 bg-black/60 px-2.5 py-1 rounded-lg text-xs font-medium backdrop-blur-md flex items-center gap-1.5">
         {participant.audioEnabled === false ? (
           <MicOff className="w-3 h-3 text-red-400" />
-        ) : participant.avatarUrl ? (
+        ) : showImage ? (
           <span className="flex items-end gap-[2px] h-3 w-3">
             <span className="w-[2.5px] bg-teal-400 rounded-full eq-bar-1" />
             <span className="w-[2.5px] bg-teal-400 rounded-full eq-bar-2" />

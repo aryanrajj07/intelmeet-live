@@ -1,0 +1,147 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "PII-free user profile accessible only to owner",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 1024 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["uid", "displayName", "createdAt"]
+    },
+    "Meeting": {
+      "title": "Meeting",
+      "description": "Meeting room metadata keyed by uppercase roomCode (minimum 8 chars)",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "maxLength": 32, "pattern": "^[A-Z0-9-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "hostId": { "type": "string", "maxLength": 128 },
+        "hostName": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "description": "active | scheduled | ended | deleted" },
+        "scheduledAt": { "type": "string", "maxLength": 64 },
+        "memberIds": { "type": "array", "description": "Unique Firebase UIDs of joined members" },
+        "bannedIds": { "type": "array", "description": "Host-managed unique UIDs blocked from re-joining" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["roomCode", "title", "hostId", "hostName", "status", "memberIds", "createdAt", "updatedAt"]
+    },
+    "MeetingNotes": {
+      "title": "Meeting Notes",
+      "description": "Member-only shared meeting notes stored in /meetings/{roomCode}/meta/notes",
+      "type": "object",
+      "properties": {
+        "content": { "type": "string", "maxLength": 10000 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["content", "updatedBy", "updatedAt"]
+    },
+    "Participant": {
+      "title": "Room Participant",
+      "description": "Live presence and media state inside a meeting room",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 1024 },
+        "audioEnabled": { "type": "boolean" },
+        "videoEnabled": { "type": "boolean" },
+        "isHandRaised": { "type": "boolean" },
+        "isScreenSharing": { "type": "boolean" },
+        "joinedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "displayName", "audioEnabled", "videoEnabled", "isHandRaised", "isScreenSharing", "joinedAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "Chat Message",
+      "description": "Real-time text and emoji chat message in a meeting",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "text": { "type": "string", "maxLength": 2000 },
+        "time": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["senderId", "senderName", "text", "time", "createdAt"]
+    },
+    "MessageReaction": {
+      "title": "Message Reaction",
+      "description": "Per-user emoji reaction attached to a chat message (allowlisted emojis)",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "emoji": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["messageId", "userId", "emoji", "createdAt"]
+    },
+    "FloatingReaction": {
+      "title": "Floating Emoji Reaction",
+      "description": "Live floating emoji burst on the video stage (allowlisted emojis)",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 80 },
+        "emoji": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["senderId", "senderName", "emoji", "createdAt"]
+    },
+    "WebRTCSignal": {
+      "title": "WebRTC Signal",
+      "description": "Peer-to-peer WebRTC SDP offer/answer or ICE candidate between meeting members",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "description": "offer | answer | candidate" },
+        "channel": { "type": "string", "description": "camera | screen" },
+        "payload": { "type": "string", "maxLength": 20000 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["fromUid", "toUid", "type", "channel", "payload", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "Owner-scoped public user profile"
+    },
+    "/meetings/{roomCode}": {
+      "schema": "Meeting",
+      "description": "Meeting rooms keyed by uppercase room code (min 8 chars, soft-deleted)"
+    },
+    "/meetings/{roomCode}/meta/{docId}": {
+      "schema": "MeetingNotes",
+      "description": "Member-only meeting metadata such as shared notes"
+    },
+    "/meetings/{roomCode}/participants/{userId}": {
+      "schema": "Participant",
+      "description": "Live participant presence and media toggles"
+    },
+    "/meetings/{roomCode}/messages/{messageId}": {
+      "schema": "ChatMessage",
+      "description": "In-meeting chat messages"
+    },
+    "/meetings/{roomCode}/messageReactions/{reactionId}": {
+      "schema": "MessageReaction",
+      "description": "Unique per-user emoji reactions on existing chat messages"
+    },
+    "/meetings/{roomCode}/reactions/{reactionId}": {
+      "schema": "FloatingReaction",
+      "description": "Live floating emoji bursts on video stage"
+    },
+    "/meetings/{roomCode}/signals/{signalId}": {
+      "schema": "WebRTCSignal",
+      "description": "Targeted WebRTC signaling messages between meeting members"
+    }
+  }
+}

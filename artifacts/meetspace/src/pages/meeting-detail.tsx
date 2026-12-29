@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRoute, useLocation } from "wouter";
 import { useGetMeeting } from "@workspace/api-client-react";
 import { Button } from "@/components/ui/button";
@@ -16,28 +16,66 @@ import {
 } from "lucide-react";
 import { format } from "date-fns";
 import { useAuth } from "@/hooks/use-auth";
-import { avatarColorFor, findLocalMeeting, getAppUrl, getRoomNotes } from "@/lib/demo-store";
+import { avatarColorFor, findLocalMeeting, getAppUrl, getRoomNotes, type LocalMeeting } from "@/lib/demo-store";
+import { getCloudMeeting } from "@/lib/firestore-meetings";
 import { useToast } from "@/hooks/use-toast";
 
 export default function MeetingDetail() {
   const [, params] = useRoute("/meetings/:id");
   const id = params?.id || "";
   const [, setLocation] = useLocation();
-  const { isDemo, hasBackend } = useAuth();
+  const { isFirebaseAuth, isDemo, hasBackend } = useAuth();
   const { toast } = useToast();
   const [copied, setCopied] = useState(false);
+  const [cloudMeeting, setCloudMeeting] = useState<LocalMeeting | null>(null);
+  const [cloudLoading, setCloudLoading] = useState(isFirebaseAuth);
 
-  const useApi = hasBackend && !isDemo;
+  const useApi = !isFirebaseAuth && hasBackend && !isDemo;
   const { data: apiMeeting, isLoading } = useGetMeeting(id, {
     query: { enabled: useApi && !!id, queryKey: ["getMeeting", id] },
   });
 
-  const meeting = useApi ? apiMeeting : findLocalMeeting(id);
+  useEffect(() => {
+    if (!isFirebaseAuth || !id) {
+      setCloudLoading(false);
+      return;
+    }
+    setCloudLoading(true);
+    getCloudMeeting(id)
+      .then((m) => {
+        if (!m || m.status === "deleted") {
+          setCloudMeeting(null);
+          return;
+        }
+        setCloudMeeting({
+          id: m.id,
+          title: m.title,
+          hostId: m.hostId,
+          hostName: m.hostName,
+          roomCode: m.roomCode,
+          status: m.status as "active" | "scheduled" | "ended",
+          scheduledAt: m.scheduledAt,
+          duration: null,
+          notes: m.notes,
+          participants: m.memberIds.map((uid) => ({
+            userId: uid,
+            name: uid === m.hostId ? m.hostName : "Member",
+            joinedAt: m.createdAt,
+          })),
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt,
+        });
+      })
+      .catch(() => setCloudMeeting(null))
+      .finally(() => setCloudLoading(false));
+  }, [isFirebaseAuth, id]);
+
+  const meeting = isFirebaseAuth ? cloudMeeting : useApi ? apiMeeting : findLocalMeeting(id);
   const localNotes = meeting
-    ? getRoomNotes(meeting.roomCode) || ("notes" in meeting ? meeting.notes || "" : "")
+    ? ("notes" in meeting ? meeting.notes || "" : "") || getRoomNotes(meeting.roomCode)
     : "";
 
-  if (useApi && isLoading) {
+  if ((useApi && isLoading) || (isFirebaseAuth && cloudLoading)) {
     return (
       <div className="space-y-6 animate-pulse max-w-4xl mx-auto">
         <div className="h-9 w-1/3 bg-white/[0.06] rounded-xl" />
@@ -226,7 +264,7 @@ export default function MeetingDetail() {
         <div>
           <div className="surface-panel p-6 rounded-2xl border border-white/[0.08] space-y-4">
             <h2 className="text-base font-semibold text-slate-100">
-              Participants ({meeting.participants?.length || 0})
+              Members ({meeting.participants?.length || 0})
             </h2>
             <div className="space-y-3">
               {meeting.participants?.map((p, i) => (
