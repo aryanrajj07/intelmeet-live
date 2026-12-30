@@ -26,15 +26,31 @@ import {
   AlertCircle,
   MoreVertical,
   CornerUpLeft,
+  SlidersHorizontal,
+  Wifi,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { BrandLogo } from "@/components/brand-logo";
 import { EmojiPickerPanel } from "@/components/emoji-picker";
+import { VideoSettingsPanel } from "@/components/video-settings-popover";
 import { GoogleSignInButton, OpenInBrowserLink } from "@/components/google-button";
 import { useAuth } from "@/hooks/use-auth";
 import { useToast } from "@/hooks/use-toast";
+import {
+  applyCameraConstraints,
+  applyQualityToPeer,
+  buildFilterCss,
+  getQualityPreset,
+  loadSavedFilter,
+  loadSavedQuality,
+  saveFilterPreference,
+  saveQualityPreference,
+  type CameraFilterId,
+  type FilterAdjustments,
+  type VideoQualityId,
+} from "@/lib/video-settings";
 import {
   QUICK_REACTIONS,
   MESSAGE_REACTIONS,
@@ -241,6 +257,22 @@ export default function Room() {
   const [isRecording, setIsRecording] = useState(false);
   const [meetingTime, setMeetingTime] = useState(0);
 
+  // Low-bandwidth & camera enhancement filters (persisted)
+  const [initialQuality] = useState(() => loadSavedQuality());
+  const [qualityId, setQualityId] = useState<VideoQualityId>(initialQuality.id);
+  const [initialFilter] = useState(() => loadSavedFilter());
+  const [filterId, setFilterId] = useState<CameraFilterId>(initialFilter.id);
+  const [filterAdj, setFilterAdj] = useState<FilterAdjustments>(initialFilter.adj);
+  const [showVideoSettings, setShowVideoSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"filters" | "speed">("filters");
+  const [showLobbySettings, setShowLobbySettings] = useState(false);
+
+  const qualityPreset = useMemo(() => getQualityPreset(qualityId), [qualityId]);
+  const activeFilterCss = useMemo(
+    () => buildFilterCss(filterId, filterAdj),
+    [filterId, filterAdj]
+  );
+
   // Side panel, chat, emojis, notes (start closed on mobile so video + Leave dock show immediately)
   const [sideTab, setSideTab] = useState<SideTab | null>(() =>
     typeof window !== "undefined" && window.innerWidth >= 640 ? "chat" : null
@@ -288,6 +320,13 @@ export default function Room() {
   const popupTimersRef = useRef<Map<string, number>>(new Map());
   const sideTabRef = useRef<SideTab | null>(sideTab);
   const notesTimerRef = useRef<number | null>(null);
+  const qualityPresetRef = useRef(qualityPreset);
+  const activeFilterCssRef = useRef(activeFilterCss);
+  const filterCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const filterSourceVideoRef = useRef<HTMLVideoElement | null>(null);
+  const filterRafRef = useRef<number | null>(null);
+  const processedStreamRef = useRef<MediaStream | null>(null);
+  const autoDetectToastedRef = useRef(false);
   const myIdRef = useRef<string>(
     authUser?.id || `guest_${Math.random().toString(36).slice(2, 9)}`
   );
@@ -295,6 +334,14 @@ export default function Room() {
   useEffect(() => {
     if (authUser?.id) myIdRef.current = authUser.id;
   }, [authUser?.id]);
+
+  useEffect(() => {
+    qualityPresetRef.current = qualityPreset;
+  }, [qualityPreset]);
+
+  useEffect(() => {
+    activeFilterCssRef.current = activeFilterCss;
+  }, [activeFilterCss]);
 
   // Attach local camera stream
   useEffect(() => {
@@ -311,17 +358,58 @@ export default function Room() {
     screenStreamRef.current = screenStream;
   }, [screenStream]);
 
-  // Request camera/mic gracefully on mount
+  // Notify once if slow network was auto-detected
+  useEffect(() => {
+    if (initialQuality.autoDetected && !autoDetectToastedRef.current) {
+      autoDetectToastedRef.current = true;
+      toast({
+        title: "Slow connection detected — Data Saver enabled",
+        description: "Switched to low-bandwidth video (~120 kbps) so your call stays smooth.",
+      });
+    }
+  }, [initialQuality.autoDetected, toast]);
+
+  // Request camera/mic gracefully on mount using selected quality constraints
   useEffect(() => {
     let active = true;
+    const preset = qualityPresetRef.current;
+
     if (!navigator.mediaDevices?.getUserMedia) {
       setMediaError("Camera & mic unavailable — joined in avatar & chat mode.");
       setIsVideoOff(true);
       return;
     }
 
+    if (preset.audioOnly) {
+      setIsVideoOff(true);
+      navigator.mediaDevices
+        .getUserMedia({ audio: true })
+        .then((audioStream) => {
+          if (!active) {
+            audioStream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          setLocalStream(audioStream);
+          setMediaError("Audio Only mode active — ultra-low data (~28 kbps).");
+        })
+        .catch(() => {
+          if (!active) return;
+          setMediaError("Camera & mic not enabled — you can still chat and share emojis!");
+        });
+      return () => {
+        active = false;
+      };
+    }
+
     navigator.mediaDevices
-      .getUserMedia({ video: true, audio: true })
+      .getUserMedia({
+        video: {
+          width: { ideal: preset.width },
+          height: { ideal: preset.height },
+          frameRate: { ideal: preset.frameRate, max: preset.frameRate },
+        },
+        audio: true,
+      })
       .then((stream) => {
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
@@ -473,7 +561,17 @@ export default function Room() {
 
       const stream = channel === "screen" ? screenStreamRef.current : localStreamRef.current;
       if (stream) {
-        stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+        if (channel === "camera") {
+          const processedTrack = processedStreamRef.current?.getVideoTracks()[0];
+          stream.getTracks().forEach((track) => {
+            const trackToSend =
+              track.kind === "video" && processedTrack ? processedTrack : track;
+            pc.addTrack(trackToSend, stream);
+          });
+          void applyQualityToPeer(pc, qualityPresetRef.current);
+        } else {
+          stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+        }
       }
 
       pc.ontrack = (ev) => {
@@ -638,6 +736,9 @@ export default function Room() {
               peer.pendingCandidates = [];
               const answer = await peer.pc.createAnswer();
               await peer.pc.setLocalDescription(answer);
+              if (sig.channel === "camera") {
+                void applyQualityToPeer(peer.pc, qualityPresetRef.current);
+              }
               await sendWebRTCSignal(roomCode, {
                 fromUid: myId,
                 toUid: sig.fromUid,
@@ -648,6 +749,9 @@ export default function Room() {
             } else if (sig.type === "answer") {
               if (peer.pc.signalingState === "have-local-offer") {
                 await peer.pc.setRemoteDescription(new RTCSessionDescription(parsed));
+                if (sig.channel === "camera") {
+                  void applyQualityToPeer(peer.pc, qualityPresetRef.current);
+                }
                 for (const c of peer.pendingCandidates) {
                   await peer.pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
                 }
@@ -751,11 +855,127 @@ export default function Room() {
     };
   }, [hasJoined, isFirebaseAuth, cloudRoomActive, roomCode, displayName, ensurePeer, spawnFloatingReaction, pushHandNotice, pushChatPopup]);
 
+  const replaceVideoTrackOnPeers = useCallback((track: MediaStreamTrack | null) => {
+    if (!track) return;
+    Object.values(peersRef.current).forEach(({ pc }) => {
+      const videoSender = pc.getSenders().find((s) => s.track?.kind === "video");
+      if (videoSender) {
+        void videoSender.replaceTrack(track).catch(() => {});
+      }
+    });
+  }, []);
+
+  const stopFilterPipeline = useCallback(() => {
+    if (filterRafRef.current !== null) {
+      cancelAnimationFrame(filterRafRef.current);
+      filterRafRef.current = null;
+    }
+    if (filterSourceVideoRef.current) {
+      filterSourceVideoRef.current.pause();
+      filterSourceVideoRef.current.srcObject = null;
+      filterSourceVideoRef.current = null;
+    }
+    if (processedStreamRef.current) {
+      processedStreamRef.current.getTracks().forEach((t) => t.stop());
+      processedStreamRef.current = null;
+    }
+    filterCanvasRef.current = null;
+  }, []);
+
+  // Optional offscreen canvas processor so remote callers also receive enhanced video
+  // Automatically skipped in Data Saver / Audio Only modes to keep CPU & battery light.
+  const shouldProcessOutgoing =
+    Boolean(localStream?.getVideoTracks().length) &&
+    !isVideoOff &&
+    !qualityPreset.reduceMotion &&
+    !qualityPreset.audioOnly &&
+    activeFilterCss !== "none";
+
+  useEffect(() => {
+    const rawVideoTrack = localStream?.getVideoTracks()[0] || null;
+    if (!shouldProcessOutgoing || !rawVideoTrack || !localStream) {
+      if (processedStreamRef.current) {
+        stopFilterPipeline();
+        replaceVideoTrackOnPeers(rawVideoTrack);
+      }
+      return;
+    }
+
+    if (typeof document === "undefined") return;
+    const testCanvas = document.createElement("canvas");
+    const testCtx = testCanvas.getContext("2d");
+    if (!testCtx || typeof testCtx.filter !== "string" || typeof testCanvas.captureStream !== "function") {
+      return;
+    }
+
+    // Already running — activeFilterCssRef drives ctx.filter live with zero restart
+    if (processedStreamRef.current) {
+      return;
+    }
+
+    const srcVideo = document.createElement("video");
+    srcVideo.muted = true;
+    srcVideo.playsInline = true;
+    srcVideo.srcObject = new MediaStream([rawVideoTrack]);
+    filterSourceVideoRef.current = srcVideo;
+    filterCanvasRef.current = testCanvas;
+
+    let cancelled = false;
+    const fps = Math.max(10, Math.min(30, qualityPresetRef.current.frameRate));
+
+    srcVideo
+      .play()
+      .then(() => {
+        if (cancelled) return;
+        const w = srcVideo.videoWidth || qualityPresetRef.current.width || 640;
+        const h = srcVideo.videoHeight || qualityPresetRef.current.height || 360;
+        testCanvas.width = w;
+        testCanvas.height = h;
+
+        const renderFrame = () => {
+          if (cancelled || !filterCanvasRef.current || !filterSourceVideoRef.current) return;
+          const v = filterSourceVideoRef.current;
+          const c = filterCanvasRef.current;
+          if (v.videoWidth > 0 && (c.width !== v.videoWidth || c.height !== v.videoHeight)) {
+            c.width = v.videoWidth;
+            c.height = v.videoHeight;
+          }
+          const ctx = c.getContext("2d");
+          if (ctx && v.readyState >= 2) {
+            ctx.filter = activeFilterCssRef.current || "none";
+            ctx.drawImage(v, 0, 0, c.width, c.height);
+          }
+          filterRafRef.current = requestAnimationFrame(renderFrame);
+        };
+
+        renderFrame();
+        const captured = testCanvas.captureStream(fps);
+        processedStreamRef.current = captured;
+        const filteredTrack = captured.getVideoTracks()[0];
+        if (filteredTrack) {
+          filteredTrack.enabled = rawVideoTrack.enabled;
+          replaceVideoTrackOnPeers(filteredTrack);
+        }
+      })
+      .catch(() => {
+        // Fallback gracefully to raw camera track + CSS local preview
+        stopFilterPipeline();
+      });
+
+    return () => {
+      cancelled = true;
+      stopFilterPipeline();
+      const rawTrack = localStreamRef.current?.getVideoTracks()[0] || null;
+      replaceVideoTrackOnPeers(rawTrack);
+    };
+  }, [shouldProcessOutgoing, localStream, stopFilterPipeline, replaceVideoTrackOnPeers]);
+
   useEffect(() => {
     return () => {
+      stopFilterPipeline();
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [stopFilterPipeline]);
 
   const syncMyPresence = useCallback(
     (patch: { audio?: boolean; video?: boolean; hand?: boolean; screen?: boolean }) => {
@@ -792,6 +1012,97 @@ export default function Room() {
     [cloudRoomActive, hasJoined, roomCode, displayName, authUser?.avatarUrl, isMuted, isVideoOff, isHandRaised, isScreenSharing]
   );
 
+  const handleQualityChange = useCallback(
+    async (nextId: VideoQualityId) => {
+      const preset = getQualityPreset(nextId);
+      setQualityId(nextId);
+      saveQualityPreference(nextId);
+      qualityPresetRef.current = preset;
+
+      const stream = localStreamRef.current;
+
+      if (preset.audioOnly) {
+        stopFilterPipeline();
+        stream?.getVideoTracks().forEach((t) => {
+          t.enabled = false;
+        });
+        setIsVideoOff(true);
+        syncMyPresence({ video: false });
+        Object.values(peersRef.current).forEach(({ pc }) => {
+          void applyQualityToPeer(pc, preset);
+        });
+        toast({
+          title: "Audio Only mode enabled",
+          description: "Video paused so voice & chat stay clear on ultra-slow speeds (~28 kbps).",
+        });
+        return;
+      }
+
+      // Leaving Audio Only: acquire a video track if we don't have one yet
+      let targetStream = stream;
+      const existingVideoTrack = targetStream?.getVideoTracks()[0];
+      if (!existingVideoTrack && navigator.mediaDevices?.getUserMedia) {
+        try {
+          const camStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              width: { ideal: preset.width },
+              height: { ideal: preset.height },
+              frameRate: { ideal: preset.frameRate, max: preset.frameRate },
+            },
+          });
+          const newTrack = camStream.getVideoTracks()[0];
+          const combined = new MediaStream([
+            ...(targetStream ? targetStream.getAudioTracks() : []),
+            newTrack,
+          ]);
+          targetStream = combined;
+          localStreamRef.current = combined;
+          setLocalStream(combined);
+          setIsVideoOff(false);
+          setMediaError(null);
+          syncMyPresence({ video: true });
+          Object.values(peersRef.current).forEach(({ pc }) => {
+            const videoSender = pc.getSenders().find((s) => s.track?.kind === "video");
+            if (videoSender) {
+              void videoSender.replaceTrack(newTrack).catch(() => {});
+            } else {
+              pc.addTrack(newTrack, combined);
+            }
+          });
+        } catch {
+          setMediaError("Could not start camera — continuing with audio & chat.");
+        }
+      } else if (existingVideoTrack) {
+        await applyCameraConstraints(targetStream, preset);
+        if (isVideoOff) {
+          existingVideoTrack.enabled = true;
+          setIsVideoOff(false);
+          syncMyPresence({ video: true });
+        }
+      }
+
+      Object.values(peersRef.current).forEach(({ pc }) => {
+        void applyQualityToPeer(pc, preset);
+      });
+
+      toast({
+        title: `${preset.label} active`,
+        description: `${preset.width}×${preset.height} @ ${preset.frameRate}fps (${preset.bandwidthLabel})`,
+      });
+    },
+    [isVideoOff, stopFilterPipeline, syncMyPresence, toast]
+  );
+
+  const handleFilterChange = useCallback((nextId: CameraFilterId) => {
+    setFilterId(nextId);
+    saveFilterPreference(nextId, filterAdj);
+  }, [filterAdj]);
+
+  const handleAdjustmentsChange = useCallback((adj: FilterAdjustments) => {
+    setFilterAdj(adj);
+    saveFilterPreference(filterId, adj);
+  }, [filterId]);
+
   const toggleMute = useCallback(() => {
     const nextMuted = !isMuted;
     const track = localStream?.getAudioTracks()[0];
@@ -803,10 +1114,16 @@ export default function Room() {
   const toggleVideo = useCallback(() => {
     const nextOff = !isVideoOff;
     const track = localStream?.getVideoTracks()[0];
+    if (!nextOff && !track && qualityPresetRef.current.audioOnly) {
+      void handleQualityChange("balanced");
+      return;
+    }
     if (track) track.enabled = !nextOff;
+    const processedTrack = processedStreamRef.current?.getVideoTracks()[0];
+    if (processedTrack) processedTrack.enabled = !nextOff;
     setIsVideoOff(nextOff);
     syncMyPresence({ video: !nextOff });
-  }, [isVideoOff, localStream, syncMyPresence]);
+  }, [isVideoOff, localStream, syncMyPresence, handleQualityChange]);
 
   const toggleHandRaise = useCallback(() => {
     const next = !isHandRaised;
@@ -1175,6 +1492,7 @@ export default function Room() {
 
   const leaveMeeting = () => {
     if (isRecording) stopRecording();
+    stopFilterPipeline();
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
     screenStream?.getTracks().forEach((t) => t.stop());
     if (cloudRoomActive) {
@@ -1251,7 +1569,11 @@ export default function Room() {
   // ── PRE-JOIN LOBBY ────────────────────────────────────────────────
   if (!hasJoined) {
     return (
-      <div className="min-h-screen bg-background text-foreground flex flex-col">
+      <div
+        className={`min-h-[100dvh] bg-background text-foreground flex flex-col ${
+          qualityPreset.reduceMotion ? "low-motion" : ""
+        }`}
+      >
         <header className="h-16 px-5 sm:px-8 border-b border-white/[0.06] flex items-center justify-between">
           <button
             type="button"
@@ -1275,6 +1597,7 @@ export default function Room() {
                     autoPlay
                     playsInline
                     muted
+                    style={activeFilterCss !== "none" ? { filter: activeFilterCss } : undefined}
                     className="w-full h-full object-cover scale-x-[-1]"
                   />
                 ) : (
@@ -1301,7 +1624,20 @@ export default function Room() {
                   </div>
                 )}
 
-                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2.5 bg-black/55 backdrop-blur-xl px-3 py-2 rounded-full border border-white/10">
+                <div className="absolute top-3 left-3 flex items-center gap-1.5">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold backdrop-blur-md border ${
+                      qualityId === "datasaver" || qualityId === "audio"
+                        ? "bg-amber-500/20 border-amber-400/40 text-amber-200"
+                        : "bg-black/50 border-white/15 text-slate-200"
+                    }`}
+                  >
+                    <Wifi className="w-3 h-3" />
+                    {qualityPreset.shortLabel}
+                  </span>
+                </div>
+
+                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-black/55 backdrop-blur-xl px-3 py-2 rounded-full border border-white/10">
                   <button
                     type="button"
                     onClick={toggleMute}
@@ -1322,8 +1658,35 @@ export default function Room() {
                   >
                     {isVideoOff ? <VideoOff className="w-4 h-4" /> : <VideoIcon className="w-4 h-4" />}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowLobbySettings((v) => !v)}
+                    className={`h-10 px-3.5 rounded-full flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      showLobbySettings
+                        ? "bg-teal-500 text-slate-950 font-semibold"
+                        : "bg-white/12 text-white hover:bg-white/20"
+                    }`}
+                    title="Camera filters & slow-internet speed mode"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Filters &amp; Speed</span>
+                  </button>
                 </div>
               </div>
+
+              {showLobbySettings && (
+                <VideoSettingsPanel
+                  compact
+                  qualityId={qualityId}
+                  onChangeQuality={(id) => void handleQualityChange(id)}
+                  filterId={filterId}
+                  onChangeFilter={handleFilterChange}
+                  adjustments={filterAdj}
+                  onChangeAdjustments={handleAdjustmentsChange}
+                  onClose={() => setShowLobbySettings(false)}
+                />
+              )}
+
               <p className="text-[11px] text-slate-500 text-center">
                 Shortcuts inside room: <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">M</kbd> mute,{" "}
                 <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06]">V</kbd> camera,{" "}
@@ -1454,7 +1817,11 @@ export default function Room() {
     participantEntries.filter(([, p]) => p.isHandRaised).length + (isHandRaised ? 1 : 0);
 
   return (
-    <div className="h-[100dvh] w-full bg-[#090D12] text-slate-100 flex overflow-hidden">
+    <div
+      className={`h-[100dvh] w-full bg-[#090D12] text-slate-100 flex overflow-hidden ${
+        qualityPreset.reduceMotion ? "low-motion" : ""
+      }`}
+    >
       {/* Hand-raise notifications */}
       <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 flex flex-col gap-2 pointer-events-none">
         {handNotifications.map((n) => (
@@ -1507,7 +1874,30 @@ export default function Room() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowReactionBar(false);
+                setShowMobileMore(false);
+                if (showVideoSettings && settingsTab === "speed") {
+                  setShowVideoSettings(false);
+                } else {
+                  setSettingsTab("speed");
+                  setShowVideoSettings(true);
+                }
+              }}
+              title="Video speed & data saver settings"
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                qualityId === "datasaver" || qualityId === "audio"
+                  ? "bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25"
+                  : "bg-teal-500/10 border-teal-400/25 text-teal-200 hover:bg-teal-500/20"
+              }`}
+            >
+              <Wifi className="w-3 h-3 shrink-0" />
+              <span>{qualityPreset.shortLabel}</span>
+            </button>
+
             {participantEntries.filter(([, p]) => !p.isSample).length === 0 && (
               <button
                 type="button"
@@ -1561,7 +1951,7 @@ export default function Room() {
         </div>
 
         {/* Live Chat Pop-Up Overlay (visible over video when chat is closed) */}
-        {chatPopups.length > 0 && sideTab !== "chat" && !showMobileMore && !showReactionBar && (
+        {chatPopups.length > 0 && sideTab !== "chat" && !showMobileMore && !showReactionBar && !showVideoSettings && (
           <div
             aria-live="polite"
             className={`${
@@ -1725,6 +2115,7 @@ export default function Room() {
                   avatarUrl={authUser?.avatarUrl || undefined}
                   isMuted={isMuted}
                   isHandRaised={isHandRaised}
+                  filterCss={activeFilterCss}
                   compact
                 />
                 {participantEntries.map(([id, p]) =>
@@ -1762,6 +2153,7 @@ export default function Room() {
                 avatarUrl={authUser?.avatarUrl || undefined}
                 isMuted={isMuted}
                 isHandRaised={isHandRaised}
+                filterCss={activeFilterCss}
               />
 
               {participantEntries.map(([id, p], idx) => {
@@ -1828,6 +2220,29 @@ export default function Room() {
             </div>
           )}
 
+          {/* Camera Filters & Low-Bandwidth Speed Settings Popover */}
+          {showVideoSettings && (
+            <>
+              <div
+                className="fixed inset-0 z-30 bg-black/35 sm:bg-transparent"
+                onClick={() => setShowVideoSettings(false)}
+              />
+              <div className="absolute bottom-[74px] sm:bottom-20 left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-40">
+                <VideoSettingsPanel
+                  key={settingsTab}
+                  qualityId={qualityId}
+                  onChangeQuality={(id) => void handleQualityChange(id)}
+                  filterId={filterId}
+                  onChangeFilter={handleFilterChange}
+                  adjustments={filterAdj}
+                  onChangeAdjustments={handleAdjustmentsChange}
+                  defaultTab={settingsTab}
+                  onClose={() => setShowVideoSettings(false)}
+                />
+              </div>
+            </>
+          )}
+
           {/* Mobile "More" Controls Popover */}
           {showMobileMore && (
             <>
@@ -1835,74 +2250,107 @@ export default function Room() {
                 className="fixed inset-0 z-30 sm:hidden bg-black/40"
                 onClick={() => setShowMobileMore(false)}
               />
-              <div className="sm:hidden absolute bottom-[74px] left-3 right-3 z-40 surface-glass border border-white/12 rounded-2xl p-3 shadow-2xl grid grid-cols-3 gap-2">
-                <MobileMoreItem
-                  active={isHandRaised}
-                  activeClass="bg-amber-400/20 text-amber-200 border-amber-400/40"
-                  onClick={() => {
-                    toggleHandRaise();
-                    setShowMobileMore(false);
-                  }}
-                  icon={<Hand className="w-5 h-5" />}
-                  label={isHandRaised ? "Lower Hand" : "Raise Hand"}
-                />
-                <MobileMoreItem
-                  active={sideTab === "people"}
-                  activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
-                  onClick={() => {
-                    setSideTab("people");
-                    setShowMobileMore(false);
-                  }}
-                  icon={<Users className="w-5 h-5" />}
-                  label={`People (${participantCount})`}
-                />
-                <MobileMoreItem
-                  active={sideTab === "notes"}
-                  activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
-                  onClick={() => {
-                    setSideTab("notes");
-                    setShowMobileMore(false);
-                  }}
-                  icon={<FileText className="w-5 h-5" />}
-                  label="Notes"
-                />
-                <MobileMoreItem
-                  active={isScreenSharing}
-                  activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
-                  onClick={() => {
-                    void toggleScreenShare();
-                    setShowMobileMore(false);
-                  }}
-                  icon={isScreenSharing ? <MonitorX className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
-                  label={isScreenSharing ? "Stop Share" : "Share"}
-                />
-                <MobileMoreItem
-                  active={isRecording}
-                  activeClass="bg-red-500/25 text-red-200 border-red-400/40"
-                  onClick={() => {
-                    if (isRecording) stopRecording();
-                    else startRecording();
-                    setShowMobileMore(false);
-                  }}
-                  icon={
-                    isRecording ? (
-                      <Square className="w-4 h-4 fill-current text-red-400" />
-                    ) : (
-                      <Circle className="w-4 h-4 text-red-400 fill-red-400" />
-                    )
-                  }
-                  label={isRecording ? "Stop Rec" : "Record"}
-                />
-                <MobileMoreItem
-                  active={linkCopied}
-                  activeClass="bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
-                  onClick={() => {
-                    copyMeetingLink();
-                    setShowMobileMore(false);
-                  }}
-                  icon={linkCopied ? <Check className="w-5 h-5" /> : <Link2 className="w-5 h-5" />}
-                  label={linkCopied ? "Copied!" : "Invite"}
-                />
+              <div className="sm:hidden absolute bottom-[74px] left-3 right-3 z-40 surface-glass border border-white/12 rounded-2xl p-3 shadow-2xl space-y-2">
+                <div className="grid grid-cols-2 gap-2 pb-2 border-b border-white/[0.08]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMobileMore(false);
+                      setSettingsTab("filters");
+                      setShowVideoSettings(true);
+                    }}
+                    className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-teal-500/15 border border-teal-400/35 text-xs font-semibold text-teal-200 cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    Filters
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMobileMore(false);
+                      setSettingsTab("speed");
+                      setShowVideoSettings(true);
+                    }}
+                    className={`flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      qualityId === "datasaver" || qualityId === "audio"
+                        ? "bg-amber-500/15 border-amber-400/35 text-amber-200"
+                        : "bg-white/[0.05] border-white/10 text-slate-200"
+                    }`}
+                  >
+                    <Wifi className="w-4 h-4" />
+                    {qualityPreset.shortLabel}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <MobileMoreItem
+                    active={isHandRaised}
+                    activeClass="bg-amber-400/20 text-amber-200 border-amber-400/40"
+                    onClick={() => {
+                      toggleHandRaise();
+                      setShowMobileMore(false);
+                    }}
+                    icon={<Hand className="w-5 h-5" />}
+                    label={isHandRaised ? "Lower Hand" : "Raise Hand"}
+                  />
+                  <MobileMoreItem
+                    active={sideTab === "people"}
+                    activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
+                    onClick={() => {
+                      setSideTab("people");
+                      setShowMobileMore(false);
+                    }}
+                    icon={<Users className="w-5 h-5" />}
+                    label={`People (${participantCount})`}
+                  />
+                  <MobileMoreItem
+                    active={sideTab === "notes"}
+                    activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
+                    onClick={() => {
+                      setSideTab("notes");
+                      setShowMobileMore(false);
+                    }}
+                    icon={<FileText className="w-5 h-5" />}
+                    label="Notes"
+                  />
+                  <MobileMoreItem
+                    active={isScreenSharing}
+                    activeClass="bg-teal-500/20 text-teal-200 border-teal-400/40"
+                    onClick={() => {
+                      void toggleScreenShare();
+                      setShowMobileMore(false);
+                    }}
+                    icon={isScreenSharing ? <MonitorX className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
+                    label={isScreenSharing ? "Stop Share" : "Share"}
+                  />
+                  <MobileMoreItem
+                    active={isRecording}
+                    activeClass="bg-red-500/25 text-red-200 border-red-400/40"
+                    onClick={() => {
+                      if (isRecording) stopRecording();
+                      else startRecording();
+                      setShowMobileMore(false);
+                    }}
+                    icon={
+                      isRecording ? (
+                        <Square className="w-4 h-4 fill-current text-red-400" />
+                      ) : (
+                        <Circle className="w-4 h-4 text-red-400 fill-red-400" />
+                      )
+                    }
+                    label={isRecording ? "Stop Rec" : "Record"}
+                  />
+                  <MobileMoreItem
+                    active={linkCopied}
+                    activeClass="bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
+                    onClick={() => {
+                      copyMeetingLink();
+                      setShowMobileMore(false);
+                    }}
+                    icon={linkCopied ? <Check className="w-5 h-5" /> : <Link2 className="w-5 h-5" />}
+                    label={linkCopied ? "Copied!" : "Invite"}
+                  />
+                </div>
               </div>
             </>
           )}
@@ -1932,6 +2380,7 @@ export default function Room() {
             <DockButton
               onClick={() => {
                 setShowMobileMore(false);
+                setShowVideoSettings(false);
                 setShowReactionBar((v) => !v);
               }}
               active={showReactionBar}
@@ -1946,6 +2395,7 @@ export default function Room() {
               onClick={() => {
                 setShowReactionBar(false);
                 setShowMobileMore(false);
+                setShowVideoSettings(false);
                 setSideTab("chat");
               }}
               active={sideTab === "chat"}
@@ -1961,6 +2411,7 @@ export default function Room() {
             <DockButton
               onClick={() => {
                 setShowReactionBar(false);
+                setShowVideoSettings(false);
                 setShowMobileMore((v) => !v);
               }}
               active={showMobileMore}
@@ -2005,6 +2456,24 @@ export default function Room() {
               {isVideoOff ? <VideoOff className="w-5 h-5" /> : <VideoIcon className="w-5 h-5" />}
             </DockButton>
 
+            <DockButton
+              onClick={() => {
+                setShowReactionBar(false);
+                if (showVideoSettings && settingsTab === "filters") {
+                  setShowVideoSettings(false);
+                } else {
+                  setSettingsTab("filters");
+                  setShowVideoSettings(true);
+                }
+              }}
+              active={showVideoSettings}
+              activeClass="bg-teal-500 text-slate-950"
+              inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
+              title="Camera filters & speed settings"
+            >
+              <SlidersHorizontal className="w-5 h-5" />
+            </DockButton>
+
             <div className="w-px h-6 bg-white/10 mx-0.5" />
 
             <DockButton
@@ -2018,7 +2487,10 @@ export default function Room() {
             </DockButton>
 
             <DockButton
-              onClick={() => setShowReactionBar((v) => !v)}
+              onClick={() => {
+                setShowVideoSettings(false);
+                setShowReactionBar((v) => !v);
+              }}
               active={showReactionBar}
               activeClass="bg-amber-400 text-slate-950"
               inactiveClass="bg-white/[0.09] hover:bg-white/[0.15] text-slate-100"
@@ -2473,6 +2945,7 @@ function LocalTile({
   isMuted,
   isHandRaised,
   compact = false,
+  filterCss = "none",
 }: {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   hasStream: boolean;
@@ -2481,6 +2954,7 @@ function LocalTile({
   isMuted: boolean;
   isHandRaised: boolean;
   compact?: boolean;
+  filterCss?: string;
 }) {
   return (
     <div
@@ -2493,6 +2967,7 @@ function LocalTile({
         autoPlay
         playsInline
         muted
+        style={filterCss !== "none" ? { filter: filterCss } : undefined}
         className={`w-full h-full object-cover scale-x-[-1] ${hasStream ? "block" : "hidden"}`}
       />
       {!hasStream && (

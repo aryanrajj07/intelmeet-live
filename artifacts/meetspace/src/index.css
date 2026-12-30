@@ -251,3 +251,19 @@
 .eq-bar-1 { animation: eq-bar 0.9s ease-in-out infinite; }
 .eq-bar-2 { animation: eq-bar 0.7s ease-in-out 0.15s infinite; }
 .eq-bar-3 { animation: eq-bar 1.05s ease-in-out 0.3s infinite; }
+
+/* Ultra-light mode for slow connections / older devices */
+.low-motion .speaking-ring,
+.low-motion .eq-bar-1,
+.low-motion .eq-bar-2,
+.low-motion .eq-bar-3,
+.low-motion .animate-pulse,
+.low-motion .animate-bounce {
+  animation: none !important;
+}
+
+.low-motion .surface-glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: rgba(14, 20, 28, 0.94);
+}
