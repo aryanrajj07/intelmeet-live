@@ -105,6 +105,13 @@ interface HandNotification {
   raised: boolean;
 }
 
+interface ChatPopup {
+  id: string;
+  sender: string;
+  text: string;
+  time: string;
+}
+
 type SideTab = "chat" | "people" | "notes";
 
 const STUN: RTCConfiguration = {
@@ -256,6 +263,7 @@ export default function Room() {
   const [floatingReactions, setFloatingReactions] = useState<FloatingReaction[]>([]);
   const [participants, setParticipants] = useState<Record<string, Participant>>({});
   const [handNotifications, setHandNotifications] = useState<HandNotification[]>([]);
+  const [chatPopups, setChatPopups] = useState<ChatPopup[]>([]);
   const [linkCopied, setLinkCopied] = useState(false);
   const [notes, setNotes] = useState(() => getRoomNotes(roomCode));
   const [notesSaved, setNotesSaved] = useState(false);
@@ -274,6 +282,8 @@ export default function Room() {
   const reactionIdRef = useRef(0);
   const notifCounterRef = useRef(0);
   const prevHandsRef = useRef<Record<string, boolean>>({});
+  const popupTimersRef = useRef<Map<string, number>>(new Map());
+  const sideTabRef = useRef<SideTab | null>(sideTab);
   const notesTimerRef = useRef<number | null>(null);
   const myIdRef = useRef<string>(
     authUser?.id || `guest_${Math.random().toString(36).slice(2, 9)}`
@@ -379,8 +389,45 @@ export default function Room() {
   }, [messages.length, sideTab]);
 
   useEffect(() => {
-    if (sideTab === "chat") setUnreadCount(0);
+    sideTabRef.current = sideTab;
+    if (sideTab === "chat") {
+      setUnreadCount(0);
+      setChatPopups([]);
+      popupTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+      popupTimersRef.current.clear();
+    }
   }, [sideTab]);
+
+  useEffect(() => {
+    const timers = popupTimersRef.current;
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
+  const dismissChatPopup = useCallback((id: string) => {
+    const timer = popupTimersRef.current.get(id);
+    if (timer) {
+      window.clearTimeout(timer);
+      popupTimersRef.current.delete(id);
+    }
+    setChatPopups((prev) => prev.filter((p) => p.id !== id));
+  }, []);
+
+  const pushChatPopup = useCallback((msg: { id: string; sender: string; text: string; time: string }) => {
+    if (sideTabRef.current === "chat") return;
+    const popupId = `${msg.id}_${Date.now()}`;
+    setChatPopups((prev) => {
+      const next = [...prev, { id: popupId, sender: msg.sender, text: msg.text, time: msg.time }];
+      return next.slice(-3);
+    });
+    const timer = window.setTimeout(() => {
+      popupTimersRef.current.delete(popupId);
+      setChatPopups((prev) => prev.filter((p) => p.id !== popupId));
+    }, 5500);
+    popupTimersRef.current.set(popupId, timer);
+  }, []);
 
   const spawnFloatingReaction = useCallback((emoji: string, sender: string) => {
     const id = ++reactionIdRef.current;
@@ -450,7 +497,8 @@ export default function Room() {
 
     if (isFirebaseAuth && cloudRoomActive) {
       const unsubs: Array<() => void> = [];
-      let prevMsgLen = 0;
+      let didInitMsgs = false;
+      const seenMsgIds = new Set<string>();
 
       // Presence
       unsubs.push(
@@ -526,16 +574,24 @@ export default function Room() {
               time: r.time,
             }))
           );
-          if (rows.length > prevMsgLen && prevMsgLen > 0) {
-            const newest = rows[rows.length - 1];
-            if (newest.senderId !== myId) {
-              setSideTab((cur) => {
-                if (cur !== "chat") setUnreadCount((n) => n + 1);
-                return cur;
+          if (!didInitMsgs) {
+            rows.forEach((r) => seenMsgIds.add(r.id));
+            didInitMsgs = true;
+            return;
+          }
+          for (const r of rows) {
+            if (seenMsgIds.has(r.id)) continue;
+            seenMsgIds.add(r.id);
+            if (r.senderId !== myId && sideTabRef.current !== "chat") {
+              setUnreadCount((n) => n + 1);
+              pushChatPopup({
+                id: r.id,
+                sender: r.senderName,
+                text: r.text,
+                time: r.time,
               });
             }
           }
-          prevMsgLen = rows.length;
         })
       );
 
@@ -638,10 +694,10 @@ export default function Room() {
           });
         } else if (data.type === "chat-message") {
           setLocalMessages((prev) => [...prev, data.msg]);
-          setSideTab((cur) => {
-            if (cur !== "chat") setUnreadCount((n) => n + 1);
-            return cur;
-          });
+          if (sideTabRef.current !== "chat") {
+            setUnreadCount((n) => n + 1);
+            pushChatPopup(data.msg);
+          }
         } else if (data.type === "emoji-reaction") {
           spawnFloatingReaction(data.emoji, data.userName || "Guest");
         } else if (data.type === "message-reaction") {
@@ -679,7 +735,7 @@ export default function Room() {
       bc?.close();
       channelRef.current = null;
     };
-  }, [hasJoined, isFirebaseAuth, cloudRoomActive, roomCode, displayName, ensurePeer, spawnFloatingReaction, pushHandNotice]);
+  }, [hasJoined, isFirebaseAuth, cloudRoomActive, roomCode, displayName, ensurePeer, spawnFloatingReaction, pushHandNotice, pushChatPopup]);
 
   useEffect(() => {
     return () => {
@@ -1153,17 +1209,19 @@ export default function Room() {
           isSample: true,
         },
       }));
-      if (!isFirebaseAuth) {
-        setLocalMessages((prev) => [
-          ...prev,
-          {
-            id: `sample_${Date.now()}`,
-            senderId: "sample_maya",
-            sender: "Maya Nair",
-            text: "Hey! The audio and video grid look super sharp today 👋✨",
-            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-          },
-        ]);
+      if (!cloudRoomActive) {
+        const sampleMsg = {
+          id: `sample_${Date.now()}`,
+          senderId: "sample_maya",
+          sender: "Maya Nair",
+          text: "Hey! The audio and video grid look super sharp today 👋✨",
+          time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        };
+        setLocalMessages((prev) => [...prev, sampleMsg]);
+        if (sideTabRef.current !== "chat") {
+          setUnreadCount((n) => n + 1);
+          pushChatPopup(sampleMsg);
+        }
       }
       spawnFloatingReaction("🎉", "Maya Nair");
     } else {
@@ -1487,6 +1545,67 @@ export default function Room() {
             </div>
           ))}
         </div>
+
+        {/* Live Chat Pop-Up Overlay (visible over video when chat is closed) */}
+        {chatPopups.length > 0 && sideTab !== "chat" && !showMobileMore && !showReactionBar && (
+          <div
+            aria-live="polite"
+            className={`${
+              sideTab !== null ? "hidden sm:flex" : "flex"
+            } pointer-events-none absolute bottom-[78px] sm:bottom-24 left-3 right-3 sm:right-auto sm:w-80 z-30 flex-col gap-2`}
+          >
+            {chatPopups.map((p) => {
+              const bigEmoji = isEmojiOnly(p.text);
+              return (
+                <div
+                  key={p.id}
+                  className="pointer-events-auto surface-glass border border-white/15 rounded-2xl px-3.5 py-2.5 shadow-2xl flex items-start gap-2.5 animate-in fade-in slide-in-from-bottom-2 duration-200"
+                >
+                  <div
+                    className={`w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0 mt-0.5 ${avatarColorFor(
+                      p.sender
+                    )}`}
+                  >
+                    {p.sender[0]?.toUpperCase()}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowReactionBar(false);
+                      setShowMobileMore(false);
+                      setSideTab("chat");
+                    }}
+                    className="flex-1 min-w-0 text-left cursor-pointer"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-teal-300 truncate">
+                        {p.sender}
+                      </span>
+                      {p.time && (
+                        <span className="text-[10px] text-slate-400 shrink-0">{p.time}</span>
+                      )}
+                    </div>
+                    <p
+                      className={`mt-0.5 text-slate-100 leading-snug break-words line-clamp-2 ${
+                        bigEmoji ? "text-2xl" : "text-xs sm:text-sm"
+                      }`}
+                    >
+                      {p.text}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dismissChatPopup(p.id)}
+                    aria-label="Dismiss message preview"
+                    className="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {/* Video Stage */}
         <div className="flex-1 overflow-hidden p-3 sm:p-5 flex items-center justify-center relative">
