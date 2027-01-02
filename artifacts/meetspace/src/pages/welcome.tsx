@@ -280,7 +280,7 @@ export default function Welcome() {
                     id="hero-room-code"
                     value={joinCode}
                     onChange={(e) => setJoinCode(e.target.value)}
-                    placeholder="Enter room code (e.g. DES-2048-SYN)"
+                    placeholder="Paste invite link or room code"
                     className="h-11 bg-white/[0.04] border-white/10 text-slate-100 placeholder:text-slate-500 rounded-xl font-mono text-xs sm:text-sm focus-visible:ring-teal-500/60"
                   />
                   <Button

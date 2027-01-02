@@ -229,24 +229,64 @@ export async function joinOrCreateCloudMeeting(
   defaultTitle = "Instant Video Meeting"
 ): Promise<CloudMeeting> {
   const code = sanitizeRoomCode(roomCode);
+  let activeCode = code;
   const path = `meetings/${code}`;
   try {
-    const ref = doc(db, "meetings", code);
-    const snap = await getDoc(ref);
+    let ref = doc(db, "meetings", code);
+    let snap = await getDoc(ref);
+
+    // Backwards-compatible fallback for older links created without hyphens (e.g. 4M68HBRG4Y)
+    if (!snap.exists()) {
+      const compact = code.replace(/-/g, "");
+      if (compact !== code && compact.length >= 8) {
+        const legacyRef = doc(db, "meetings", compact);
+        const legacySnap = await getDoc(legacyRef);
+        if (legacySnap.exists() && legacySnap.data()?.status !== "deleted") {
+          ref = legacyRef;
+          snap = legacySnap;
+          activeCode = compact;
+        }
+      }
+    }
+
     if (!snap.exists()) {
       return await createCloudMeeting(user, defaultTitle, null, code);
     }
+
     const existingData = snap.data() as Record<string, unknown>;
     if (existingData.status === "deleted") {
-      throw new Error("This meeting has been deleted.");
+      throw Object.assign(new Error("This meeting has been deleted."), { isUserFacing: true });
     }
+
     const existing = mapMeeting(snap.id, existingData);
+    const bannedIds = Array.isArray(existingData.bannedIds)
+      ? (existingData.bannedIds as string[])
+      : [];
+
+    if (bannedIds.includes(user.uid)) {
+      throw Object.assign(new Error("You were removed from this meeting by the host."), {
+        isUserFacing: true,
+      });
+    }
+
+    // If the host enters a scheduled or ended meeting, automatically activate it so invited users can join
+    if (existing.hostId === user.uid && existing.status !== "active") {
+      await updateDoc(ref, {
+        status: "active",
+        updatedAt: serverTimestamp(),
+      });
+      existing.status = "active";
+    }
+
     if (!existing.memberIds.includes(user.uid)) {
       if (existing.status !== "active") {
-        throw new Error(
-          existing.status === "scheduled"
-            ? "This meeting hasn't started yet."
-            : "This meeting has already ended."
+        throw Object.assign(
+          new Error(
+            existing.status === "scheduled"
+              ? "This meeting hasn't started yet. Ask the host to open the room first."
+              : "This meeting has already ended."
+          ),
+          { isUserFacing: true }
         );
       }
       await updateDoc(ref, {
@@ -255,8 +295,9 @@ export async function joinOrCreateCloudMeeting(
       });
       existing.memberIds = [...existing.memberIds, user.uid];
     }
+
     try {
-      const notesSnap = await getDoc(doc(db, "meetings", code, "meta", "notes"));
+      const notesSnap = await getDoc(doc(db, "meetings", activeCode, "meta", "notes"));
       if (notesSnap.exists()) {
         existing.notes = String((notesSnap.data() as Record<string, unknown>).content || "");
       }
@@ -265,6 +306,18 @@ export async function joinOrCreateCloudMeeting(
     }
     return existing;
   } catch (err) {
+    if (err instanceof Error && (err as { isUserFacing?: boolean }).isUserFacing) {
+      throw err;
+    }
+    const errCode = (err as { code?: string })?.code || "";
+    if (errCode === "permission-denied") {
+      throw Object.assign(
+        new Error(
+          "Could not join this meeting. Make sure the room is active and you're signed in with Google."
+        ),
+        { isUserFacing: true }
+      );
+    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -318,7 +371,7 @@ export function subscribeUserMeetings(
     },
     (err) => {
       if (onError) onError(err);
-      handleFirestoreError(err, OperationType.LIST, "meetings");
+      console.warn("Firestore list meetings error:", err);
     }
   );
 }
@@ -343,7 +396,7 @@ export async function upsertParticipant(
   const safePhoto = safeHttpsPhoto(p.photoURL);
   const base = {
     uid: p.uid,
-    displayName: (p.displayName || "Guest").slice(0, 80),
+    displayName: (p.displayName || "Participant").slice(0, 80),
     photoURL: safePhoto,
     audioEnabled: p.audioEnabled,
     videoEnabled: p.videoEnabled,
@@ -352,7 +405,7 @@ export async function upsertParticipant(
     updatedAt: serverTimestamp(),
   };
 
-  try {
+  const writeOnce = async () => {
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, base);
@@ -362,7 +415,22 @@ export async function upsertParticipant(
         joinedAt: serverTimestamp(),
       });
     }
+  };
+
+  try {
+    await writeOnce();
   } catch (err) {
+    const errCode = (err as { code?: string })?.code || "";
+    if (errCode === "permission-denied") {
+      // Brief retry in case the memberIds update hasn't propagated across backend nodes yet
+      await new Promise((r) => setTimeout(r, 400));
+      try {
+        await writeOnce();
+        return;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.WRITE, path);
+      }
+    }
     handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
@@ -378,7 +446,8 @@ export async function removeParticipant(roomCode: string, uid: string): Promise<
 
 export function subscribeParticipants(
   roomCode: string,
-  onData: (participants: CloudParticipant[]) => void
+  onData: (participants: CloudParticipant[]) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const code = normalizeRoomCode(roomCode);
   const q = query(collection(db, "meetings", code, "participants"), limit(100));
@@ -400,7 +469,10 @@ export function subscribeParticipants(
         })
       );
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, `meetings/${code}/participants`)
+    (err) => {
+      if (onError) onError(err);
+      console.warn(`Firestore participants listener error (${code}):`, err);
+    }
   );
 }
 
@@ -427,7 +499,8 @@ export async function sendCloudMessage(
 
 export function subscribeMessages(
   roomCode: string,
-  onData: (messages: CloudChatMessage[]) => void
+  onData: (messages: CloudChatMessage[]) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const code = normalizeRoomCode(roomCode);
   const q = query(
@@ -452,7 +525,10 @@ export function subscribeMessages(
         })
       );
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, `meetings/${code}/messages`)
+    (err) => {
+      if (onError) onError(err);
+      console.warn(`Firestore messages listener error (${code}):`, err);
+    }
   );
 }
 
@@ -489,7 +565,8 @@ export async function toggleCloudMessageReaction(
 
 export function subscribeMessageReactions(
   roomCode: string,
-  onData: (reactions: CloudMessageReaction[]) => void
+  onData: (reactions: CloudMessageReaction[]) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const code = normalizeRoomCode(roomCode);
   const q = query(collection(db, "meetings", code, "messageReactions"), limit(200));
@@ -508,7 +585,10 @@ export function subscribeMessageReactions(
         })
       );
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, `meetings/${code}/messageReactions`)
+    (err) => {
+      if (onError) onError(err);
+      console.warn(`Firestore messageReactions listener error (${code}):`, err);
+    }
   );
 }
 
@@ -535,7 +615,8 @@ export async function sendCloudFloatingReaction(
 
 export function subscribeFloatingReactions(
   roomCode: string,
-  onNewReaction: (r: CloudFloatingReaction) => void
+  onNewReaction: (r: CloudFloatingReaction) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const code = normalizeRoomCode(roomCode);
   const since = Timestamp.fromMillis(Date.now() - 2500);
@@ -559,7 +640,10 @@ export function subscribeFloatingReactions(
         });
       });
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, `meetings/${code}/reactions`)
+    (err) => {
+      if (onError) onError(err);
+      console.warn(`Firestore reactions listener error (${code}):`, err);
+    }
   );
 }
 
@@ -584,7 +668,8 @@ export async function sendWebRTCSignal(
 export function subscribeIncomingSignals(
   roomCode: string,
   myUid: string,
-  onSignal: (s: CloudSignal) => void
+  onSignal: (s: CloudSignal) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const code = normalizeRoomCode(roomCode);
   const q = query(
@@ -609,7 +694,10 @@ export function subscribeIncomingSignals(
         });
       });
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, `meetings/${code}/signals`)
+    (err) => {
+      if (onError) onError(err);
+      console.warn(`Firestore signals listener error (${code}):`, err);
+    }
   );
 }
 

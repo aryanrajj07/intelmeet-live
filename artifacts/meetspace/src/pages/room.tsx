@@ -62,11 +62,13 @@ import {
   formatDuration,
   getAppUrl,
   getRoomNotes,
+  normalizeRoomCode,
   saveLocalRecording,
   saveRoomNotes,
 } from "@/lib/demo-store";
 import {
   deleteWebRTCSignal,
+  getCloudMeeting,
   joinOrCreateCloudMeeting,
   removeParticipant,
   sendCloudFloatingReaction,
@@ -210,7 +212,8 @@ function HandBadge() {
 
 export default function Room() {
   const [, params] = useRoute("/room/:roomCode");
-  const roomCode = (params?.roomCode || "INTEL-ROOM").toUpperCase();
+  const rawRouteCode = params?.roomCode || "INTEL-ROOM";
+  const roomCode = normalizeRoomCode(rawRouteCode) || "INTEL-ROOM";
   const [, setLocation] = useLocation();
   const {
     user: authUser,
@@ -225,8 +228,17 @@ export default function Room() {
   } = useAuth();
   const { toast } = useToast();
 
+  // Keep the browser URL canonical so copied invite links always match the exact Firestore room
+  useEffect(() => {
+    if (params?.roomCode && params.roomCode !== roomCode) {
+      setLocation(`/room/${roomCode}`, { replace: true });
+    }
+  }, [params?.roomCode, roomCode, setLocation]);
+
   const localMeta = findLocalMeeting(roomCode);
   const [meetingTitle, setMeetingTitle] = useState(localMeta?.title || "IntelMeet Video Room");
+  const [lobbyHostName, setLobbyHostName] = useState<string | null>(localMeta?.hostName || null);
+  const [lobbyStatus, setLobbyStatus] = useState<string | null>(localMeta?.status || null);
 
   // Pre-join lobby state
   const [hasJoined, setHasJoined] = useState(false);
@@ -242,6 +254,23 @@ export default function Room() {
       setDisplayName(authUser.name);
     }
   }, [authUser?.name]);
+
+  // Fetch live room title/host/status in pre-join lobby when signed in with Google
+  useEffect(() => {
+    if (hasJoined || !isFirebaseAuth || !roomCode) return;
+    let active = true;
+    getCloudMeeting(roomCode)
+      .then((mtg) => {
+        if (!active || !mtg) return;
+        setMeetingTitle(mtg.title);
+        setLobbyHostName(mtg.hostName);
+        setLobbyStatus(mtg.status);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [hasJoined, isFirebaseAuth, roomCode]);
 
   // Media state
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -330,10 +359,28 @@ export default function Room() {
   const myIdRef = useRef<string>(
     authUser?.id || `guest_${Math.random().toString(36).slice(2, 9)}`
   );
+  const displayNameRef = useRef(displayName);
+  const authAvatarRef = useRef(authUser?.avatarUrl || "");
+  const isMutedRef = useRef(isMuted);
+  const isVideoOffRef = useRef(isVideoOff);
+  const isHandRaisedRef = useRef(isHandRaised);
+  const isScreenSharingRef = useRef(isScreenSharing);
 
   useEffect(() => {
     if (authUser?.id) myIdRef.current = authUser.id;
-  }, [authUser?.id]);
+    authAvatarRef.current = authUser?.avatarUrl || "";
+  }, [authUser?.id, authUser?.avatarUrl]);
+
+  useEffect(() => {
+    displayNameRef.current = displayName;
+  }, [displayName]);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+    isVideoOffRef.current = isVideoOff;
+    isHandRaisedRef.current = isHandRaised;
+    isScreenSharingRef.current = isScreenSharing;
+  }, [isMuted, isVideoOff, isHandRaised, isScreenSharing]);
 
   useEffect(() => {
     qualityPresetRef.current = qualityPreset;
@@ -343,7 +390,7 @@ export default function Room() {
     activeFilterCssRef.current = activeFilterCss;
   }, [activeFilterCss]);
 
-  // Attach local camera stream
+  // Attach local camera stream (and send tracks to peers that connected before permission resolved)
   useEffect(() => {
     localStreamRef.current = localStream;
     if (localVideoRef.current && localStream) {
@@ -352,7 +399,45 @@ export default function Room() {
     if (lobbyVideoRef.current && localStream) {
       lobbyVideoRef.current.srcObject = localStream;
     }
-  }, [localStream, hasJoined, isScreenSharing]);
+    if (localStream && cloudRoomActive) {
+      const processedTrack = processedStreamRef.current?.getVideoTracks()[0];
+      Object.entries(peersRef.current).forEach(([peerUid, { pc }]) => {
+        if (pc.connectionState === "closed") return;
+        let addedNewTrack = false;
+        localStream.getTracks().forEach((track) => {
+          const trackToSend =
+            track.kind === "video" && processedTrack ? processedTrack : track;
+          const existingSender = pc.getSenders().find((s) => s.track?.kind === track.kind);
+          if (existingSender) {
+            if (existingSender.track !== trackToSend) {
+              void existingSender.replaceTrack(trackToSend).catch(() => {});
+            }
+          } else {
+            try {
+              pc.addTrack(trackToSend, localStream);
+              addedNewTrack = true;
+            } catch {
+              // ignore if sender state invalid
+            }
+          }
+        });
+        if (addedNewTrack && pc.signalingState === "stable") {
+          pc.createOffer()
+            .then(async (offer) => {
+              await pc.setLocalDescription(offer);
+              await sendWebRTCSignal(roomCode, {
+                fromUid: myIdRef.current,
+                toUid: peerUid,
+                type: "offer",
+                channel: "camera",
+                payload: JSON.stringify(offer),
+              });
+            })
+            .catch(() => {});
+        }
+      });
+    }
+  }, [localStream, hasJoined, isScreenSharing, cloudRoomActive, roomCode]);
 
   useEffect(() => {
     screenStreamRef.current = screenStream;
@@ -605,16 +690,48 @@ export default function Room() {
   useEffect(() => {
     if (!hasJoined) return;
     const myId = myIdRef.current;
-    const myName = displayName.trim() || "Guest";
+    const myName = displayNameRef.current.trim() || "Participant";
 
     if (isFirebaseAuth && cloudRoomActive) {
       const unsubs: Array<() => void> = [];
       let didInitMsgs = false;
+      let disposed = false;
+      let selfHealAttempts = 0;
       const seenMsgIds = new Set<string>();
+
+      const pushMyPresence = () => {
+        if (disposed) return;
+        void upsertParticipant(
+          roomCode,
+          {
+            uid: myId,
+            displayName: displayNameRef.current.trim() || "Participant",
+            photoURL: authAvatarRef.current,
+            audioEnabled: !isMutedRef.current,
+            videoEnabled: !isVideoOffRef.current,
+            isHandRaised: isHandRaisedRef.current,
+            isScreenSharing: isScreenSharingRef.current,
+          },
+          false
+        ).catch(() => {});
+      };
+
+      // Guarantee own presence document exists whenever this live room session starts/reconnects
+      pushMyPresence();
+
+      const onPageHide = () => {
+        void removeParticipant(roomCode, myId);
+      };
+      window.addEventListener("pagehide", onPageHide);
 
       // Presence
       unsubs.push(
         subscribeParticipants(roomCode, (list) => {
+          const hasMe = list.some((p) => p.uid === myId);
+          if (!hasMe && !disposed && selfHealAttempts < 3) {
+            selfHealAttempts += 1;
+            pushMyPresence();
+          }
           const next: Record<string, Participant> = {};
           const others = list.filter((p) => p.uid !== myId);
           for (const p of others) {
@@ -773,6 +890,8 @@ export default function Room() {
       );
 
       return () => {
+        disposed = true;
+        window.removeEventListener("pagehide", onPageHide);
         unsubs.forEach((u) => u());
         void removeParticipant(roomCode, myId);
         Object.values(peersRef.current).forEach((p) => p.pc.close());
@@ -853,7 +972,7 @@ export default function Room() {
       bc?.close();
       channelRef.current = null;
     };
-  }, [hasJoined, isFirebaseAuth, cloudRoomActive, roomCode, displayName, ensurePeer, spawnFloatingReaction, pushHandNotice, pushChatPopup]);
+  }, [hasJoined, isFirebaseAuth, cloudRoomActive, roomCode, ensurePeer, spawnFloatingReaction, pushHandNotice, pushChatPopup]);
 
   const replaceVideoTrackOnPeers = useCallback((track: MediaStreamTrack | null) => {
     if (!track) return;
@@ -1390,10 +1509,13 @@ export default function Room() {
 
   const handleJoinRoom = async (asGuestFallback = false) => {
     const finalName = displayName.trim() || authUser?.name || "Guest Host";
+    displayNameRef.current = finalName;
     setJoinError(null);
     setJoining(true);
     try {
       if (isFirebaseAuth && authUser) {
+        myIdRef.current = authUser.id;
+        authAvatarRef.current = authUser.avatarUrl || "";
         const mtg = await joinOrCreateCloudMeeting(
           roomCode,
           { uid: authUser.id, displayName: finalName, photoURL: authUser.avatarUrl || "" },
@@ -1401,6 +1523,8 @@ export default function Room() {
         );
         const targetCode = mtg.roomCode;
         setMeetingTitle(mtg.title);
+        setLobbyHostName(mtg.hostName);
+        setLobbyStatus(mtg.status);
         if (mtg.notes && !notes) setNotes(mtg.notes);
         await upsertParticipant(
           targetCode,
@@ -1416,7 +1540,7 @@ export default function Room() {
           true
         );
         if (targetCode !== roomCode) {
-          setLocation(`/room/${targetCode}`);
+          setLocation(`/room/${targetCode}`, { replace: true });
         }
         setCloudRoomActive(true);
         setHasJoined(true);
@@ -1432,17 +1556,16 @@ export default function Room() {
       setHasJoined(true);
     } catch (err) {
       setCloudRoomActive(false);
-      setJoinError(
+      const message =
         err instanceof Error && !err.message.startsWith("{")
           ? err.message
-          : "This meeting room isn't available to join right now."
-      );
+          : "Could not join this live meeting. Please check your connection and try again.";
+      setJoinError(message);
       toast({
-        title: "Could not join cloud room",
-        description: "Joined in local guest mode instead.",
+        title: "Could not join meeting",
+        description: message,
         variant: "destructive",
       });
-      setHasJoined(true);
     } finally {
       setJoining(false);
     }
@@ -1452,23 +1575,28 @@ export default function Room() {
     setJoinError(null);
     const signedIn = await signInWithGoogle();
     if (!signedIn) return;
-    setDisplayName(signedIn.name);
+    const finalName = signedIn.name || displayName.trim() || "Participant";
+    setDisplayName(finalName);
+    displayNameRef.current = finalName;
+    myIdRef.current = signedIn.id;
+    authAvatarRef.current = signedIn.avatarUrl || "";
     setJoining(true);
     try {
       const mtg = await joinOrCreateCloudMeeting(
         roomCode,
-        { uid: signedIn.id, displayName: signedIn.name, photoURL: signedIn.avatarUrl || "" },
+        { uid: signedIn.id, displayName: finalName, photoURL: signedIn.avatarUrl || "" },
         meetingTitle
       );
       const targetCode = mtg.roomCode;
       setMeetingTitle(mtg.title);
+      setLobbyHostName(mtg.hostName);
+      setLobbyStatus(mtg.status);
       if (mtg.notes) setNotes(mtg.notes);
-      myIdRef.current = signedIn.id;
       await upsertParticipant(
         targetCode,
         {
           uid: signedIn.id,
-          displayName: signedIn.name,
+          displayName: finalName,
           photoURL: signedIn.avatarUrl || "",
           audioEnabled: !isMuted,
           videoEnabled: !isVideoOff,
@@ -1478,13 +1606,22 @@ export default function Room() {
         true
       );
       if (targetCode !== roomCode) {
-        setLocation(`/room/${targetCode}`);
+        setLocation(`/room/${targetCode}`, { replace: true });
       }
       setCloudRoomActive(true);
       setHasJoined(true);
-    } catch {
+    } catch (err) {
       setCloudRoomActive(false);
-      toast({ title: "Signed in! Click Join Meeting Now to enter." });
+      const message =
+        err instanceof Error && !err.message.startsWith("{")
+          ? err.message
+          : "Signed in, but could not join the meeting yet. Please try clicking Join Meeting Now.";
+      setJoinError(message);
+      toast({
+        title: "Could not join meeting",
+        description: message,
+        variant: "destructive",
+      });
     } finally {
       setJoining(false);
     }
@@ -1697,16 +1834,40 @@ export default function Room() {
 
             <div className="lg:col-span-5 surface-panel rounded-2xl border border-white/10 p-6 sm:p-7 space-y-4">
               <div>
-                <p className="text-xs font-medium text-teal-400 uppercase tracking-wider mb-1">
-                  {isFirebaseAuth ? "Live Room Ready" : "Ready to join?"}
-                </p>
+                <div className="flex items-center gap-2 mb-1">
+                  <p className="text-xs font-medium text-teal-400 uppercase tracking-wider">
+                    {isFirebaseAuth ? "Live Room Ready" : "Join Live Call"}
+                  </p>
+                  {lobbyStatus === "active" && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
+                      Live Now
+                    </span>
+                  )}
+                  {lobbyStatus === "scheduled" && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-semibold">
+                      Scheduled
+                    </span>
+                  )}
+                </div>
                 <h1 className="text-2xl font-bold text-slate-50">{meetingTitle}</h1>
                 <p className="text-xs text-slate-400 mt-1">
                   {isFirebaseAuth
-                    ? `Joining as ${authUser?.name} — real-time video, chat & emojis enabled.`
-                    : "Sign in with Google for live multi-device video & chat, or join as guest."}
+                    ? lobbyHostName
+                      ? `Hosted by ${lobbyHostName} • Joining as ${authUser?.name} with live video, chat & emojis.`
+                      : `Joining as ${authUser?.name} — real-time video, chat & emojis enabled.`
+                    : "Sign in with Google to be added to this meeting so the host & others can see you."}
                 </p>
               </div>
+
+              {joinError && (
+                <div
+                  role="alert"
+                  className="rounded-xl bg-red-500/10 border border-red-400/35 p-3 text-xs text-red-200 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-300" />
+                  <span>{joinError}</span>
+                </div>
+              )}
 
               {!isFirebaseAuth ? (
                 <>
@@ -1714,8 +1875,8 @@ export default function Room() {
                     onClick={() => void handleGoogleJoin()}
                     loading={signingInGoogle || joining}
                     size="lg"
-                    label="Sign in with Google & Join"
-                    className="w-full h-12 text-sm"
+                    label="Sign in with Google & Join Live"
+                    className="w-full h-12 text-sm shadow-lg shadow-teal-950/30"
                   />
 
                   {authError && (
@@ -1736,7 +1897,7 @@ export default function Room() {
                       <span className="w-full border-t border-white/[0.08]" />
                     </div>
                     <div className="relative flex justify-center text-[10px] uppercase">
-                      <span className="bg-[#111720] px-2.5 text-slate-500">or join as guest</span>
+                      <span className="bg-[#111720] px-2.5 text-slate-500">or preview offline</span>
                     </div>
                   </div>
                 </>
@@ -1751,7 +1912,7 @@ export default function Room() {
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder="Enter your name"
-                  onKeyDown={(e) => e.key === "Enter" && void handleJoinRoom()}
+                  onKeyDown={(e) => e.key === "Enter" && void handleJoinRoom(!isFirebaseAuth)}
                   className="h-11 bg-white/[0.04] border-white/10 rounded-xl focus-visible:ring-teal-500/60"
                 />
               </div>
@@ -1763,14 +1924,14 @@ export default function Room() {
                 className={`w-full h-11 rounded-xl font-semibold text-sm cursor-pointer ${
                   isFirebaseAuth
                     ? "bg-teal-500 hover:bg-teal-400 text-slate-950 h-12 text-base shadow-xl shadow-teal-950/50"
-                    : "bg-slate-800 hover:bg-teal-500 hover:text-slate-950 text-slate-100"
+                    : "bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-white/10"
                 }`}
               >
                 {joining
                   ? "Joining..."
                   : isFirebaseAuth
                   ? "Join Meeting Now"
-                  : "Continue in Guest Preview"}
+                  : "Offline Preview (not visible to others)"}
               </Button>
 
               <button
@@ -1849,16 +2010,16 @@ export default function Room() {
                 <h1 className="text-sm font-semibold text-slate-100 truncate">{meetingTitle}</h1>
                 {cloudRoomActive ? (
                   <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold">
-                    Live Cloud
+                    Live Cloud • {participantCount}
                   </span>
-                ) : joinError ? (
+                ) : (
                   <span
-                    title={joinError}
-                    className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-semibold"
+                    title={joinError || "Sign in with Google to join the live call with other devices"}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-300 text-[10px] font-semibold shrink-0"
                   >
-                    Local Mode
+                    Offline Preview
                   </span>
-                ) : null}
+                )}
                 {isRecording && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 border border-red-500/35 text-red-300 text-[10px] font-semibold">
                     <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />

@@ -68,7 +68,35 @@ export function generateRoomCode(): string {
 }
 
 export function normalizeRoomCode(raw: string): string {
-  return raw.trim().toUpperCase().replace(/\s+/g, "-");
+  let value = (raw || "").trim();
+  if (!value) return "";
+
+  // Extract code if user pasted a full invite link (e.g. https://.../room/ABC-DEFG-HIJ?x=1)
+  const roomMatch = value.match(/\/room\/([^/?#]+)/i);
+  if (roomMatch?.[1]) {
+    try {
+      value = decodeURIComponent(roomMatch[1]);
+    } catch {
+      value = roomMatch[1];
+    }
+  } else {
+    value = value.split(/[?#]/)[0] || value;
+  }
+
+  const upper = value
+    .toUpperCase()
+    .replace(/[\s_]+/g, "-")
+    .replace(/[^A-Z0-9-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+
+  // Canonicalize IntelMeet 10-character generated codes (e.g. 4M68HBRG4Y -> 4M6-8HBR-G4Y)
+  const compact = upper.replace(/-/g, "");
+  if (compact.length === 10 && /^[A-Z0-9]{10}$/.test(compact)) {
+    return `${compact.slice(0, 3)}-${compact.slice(3, 7)}-${compact.slice(7, 10)}`;
+  }
+
+  return upper.slice(0, 32);
 }
 
 export function getAppUrl(path: string): string {

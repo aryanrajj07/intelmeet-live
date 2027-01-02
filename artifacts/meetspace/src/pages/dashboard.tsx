@@ -292,7 +292,7 @@ export default function Dashboard() {
           <Input
             value={joinCode}
             onChange={(e) => setJoinCode(e.target.value)}
-            placeholder="DES-2048-SYN"
+            placeholder="Paste link or room code"
             className="h-10 md:w-56 bg-black/30 border-white/10 font-mono text-sm rounded-xl focus-visible:ring-teal-500/60"
           />
           <Button
